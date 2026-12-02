@@ -1,0 +1,31 @@
+[Unit]
+Description=LanPrint - LAN web print page for CUPS
+After=network.target cups.service
+Wants=cups.service
+
+[Service]
+Type=simple
+User=lanprint
+Group=lanprint
+WorkingDirectory=/opt/lanprint
+Environment=PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+Environment=HOME=/var/lib/lanprint LANPRINT_PORT=18080
+EnvironmentFile=-/etc/lanprint.env
+ExecStart=/opt/lanprint/.venv/bin/waitress-serve --listen=0.0.0.0:${LANPRINT_PORT} --threads=8 --call lanprint:create_app
+Restart=on-failure
+RestartSec=3
+
+# 服务只接收局域网上传的文件并转交 CUPS，不需要写系统目录或提权
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/lanprint
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

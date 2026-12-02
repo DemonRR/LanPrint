@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>打印后台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='4' y='7' width='16' height='10' rx='2' fill='%231f6feb'/%3E%3Crect x='7' y='13' width='10' height='7' rx='1' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body>
+  <main class="page page-wide">
+    <header class="admin-head">
+      <h1>打印后台</h1>
+      <nav>
+        <a class="btn btn-sm btn-secondary" href="{{ url_for('lanprint.index') }}">返回打印页</a>
+        <form class="inline-form" method="post" action="{{ url_for('admin.logout') }}">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-sm btn-secondary" type="submit">退出登录</button>
+        </form>
+      </nav>
+    </header>
+
+    {% with messages = get_flashed_messages(with_categories=true) %}
+      {% for category, message in messages %}<p class="flash {{ category }}">{{ message }}</p>{% endfor %}
+    {% endwith %}
+
+    <section class="card">
+      <div class="card-head"><h2>打印机</h2></div>
+      {% if load_error %}
+        <p class="error">{{ load_error }}</p>
+      {% else %}
+        <p class="printer-line"><span class="badge {{ printer.badge }}">{{ printer.state_label }}</span>&nbsp; {{ printer.label }}（队列 {{ printer.name }}）</p>
+        {% if printer.reasons %}<p class="hint">状态原因：{{ printer.reasons | join("，") }}</p>{% endif %}
+        {% if printer.message %}<p class="hint">最近消息：{{ printer.message }}</p>{% endif %}
+      {% endif %}
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>访问密码</h2>
+        <span class="hint">同事在打印页输入的密码</span>
+      </div>
+      <form method="post" action="{{ url_for('admin.access_password') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-row">
+          <label>新密码
+            <input name="new_password" type="password" required minlength="4" maxlength="64" autocomplete="new-password">
+          </label>
+          <label>再输一次
+            <input name="confirm_password" type="password" required minlength="4" maxlength="64" autocomplete="new-password">
+          </label>
+        </div>
+        <button class="btn btn-primary" type="submit">保存访问密码</button>
+      </form>
+      <span class="hint">打印页上显示的提示语：{{ access_hint or "（未设置）" }}。改提示语请编辑 /etc/lanprint.env 里的 LANPRINT_ACCESS_HINT，然后执行 sudo systemctl restart lanprint。</span>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>后台密码</h2>
+        <span class="hint">登录这个页面用的密码</span>
+      </div>
+      <form method="post" action="{{ url_for('admin.admin_password') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <div class="form-row">
+          <label>当前密码
+            <input name="current_password" type="password" required autocomplete="current-password">
+          </label>
+          <label>新密码
+            <input name="new_password" type="password" required minlength="4" maxlength="64" autocomplete="new-password">
+          </label>
+          <label>再输一次
+            <input name="confirm_password" type="password" required minlength="4" maxlength="64" autocomplete="new-password">
+          </label>
+        </div>
+        <button class="btn btn-primary" type="submit">保存后台密码</button>
+      </form>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>打印记录<span class="hint">{{ jobs | length }} 条</span></h2>
+        {% if not load_error %}
+        <form method="post" action="{{ url_for('admin.jobs_clear') }}" onsubmit="return confirm('确定清空全部打印记录？还在排队的任务也会被取消。')">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+          <button class="btn btn-sm btn-danger" type="submit">清空全部记录</button>
+        </form>
+        {% endif %}
+      </div>
+      {% if load_error %}
+        <p class="error">{{ load_error }}</p>
+      {% else %}
+      <table class="jobs">
+        <thead>
+          <tr><th>时间</th><th>文件</th><th>状态</th><th>页数</th><th>来源</th><th></th></tr>
+        </thead>
+        <tbody>
+          {% for job in jobs %}
+            <tr>
+              <td class="meta">{{ job.created | datetime }}</td>
+              <td class="title">{{ job.title }}</td>
+              <td><span class="badge {{ job.badge }}">{{ job.state_label }}</span></td>
+              <td class="meta">{{ job.pages }}</td>
+              <td class="meta">{{ job.client or "—" }}</td>
+              <td class="meta">
+                <form method="post" action="{{ url_for('admin.job_delete', job_id=job.id) }}" onsubmit="return confirm('删除这条打印记录？')">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                  <button class="btn btn-link" type="submit">删除</button>
+                </form>
+              </td>
+            </tr>
+          {% else %}
+            <tr><td class="empty" colspan="6">还没有打印记录</td></tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% endif %}
+      <span class="hint">上传的文件在提交打印后立即删除，这里只保留打印记录。删除记录不影响已经打出来的纸。</span>
+    </section>
+  </main>
+</body>
+</html>

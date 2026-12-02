@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#1f6feb">
+  <title>局域网打印</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='4' y='7' width='16' height='10' rx='2' fill='%231f6feb'/%3E%3Crect x='7' y='13' width='10' height='7' rx='1' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
+</head>
+<body data-auth-required="{{ '1' if access_required else '0' }}">
+  <main class="page">
+    <header class="topbar">
+      <div class="topbar-text">
+        <h1>局域网打印</h1>
+        <p class="printer-line"><span id="printer-name">正在连接打印服务…</span></p>
+      </div>
+      <span id="printer-state" class="badge badge-unknown">连接中</span>
+    </header>
+    <p id="printer-note" class="note" hidden></p>
+
+    <section class="card">
+      <label class="dropzone" id="dropzone" for="file-input">
+        <input id="file-input" class="visually-hidden" type="file" multiple accept="{{ accept }}">
+        <span class="dropzone-title"><strong>点击选择文件</strong>，或把文件拖到这里</span>
+        <span class="hint">支持 PDF、Word、Excel、PPT、文本，单个文件不超过 {{ max_file_mb }} MB</span>
+      </label>
+
+      <div class="options">
+        <label>份数
+          <input id="copies" type="number" inputmode="numeric" min="1" max="99" value="1">
+        </label>
+        <label class="grow">页码
+          <input id="page-ranges" type="text" placeholder="留空 = 全部，如 1-3,5" autocomplete="off">
+        </label>
+        <label>一张纸打几页
+          <select id="number-up">
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="4">4</option>
+            <option value="6">6</option>
+            <option value="9">9</option>
+          </select>
+        </label>
+        <label>奇偶页
+          <select id="page-set">
+            <option value="all">全部</option>
+            <option value="odd">仅奇数页</option>
+            <option value="even">仅偶数页</option>
+          </select>
+        </label>
+      </div>
+      <p class="hint options-hint">
+        “一张纸打几页”会把多个页面缩小拼到一张纸上。打印机不能自动双面，需要双面时：先选“仅奇数页”打印，纸张翻面放回后再选“仅偶数页”。
+      </p>
+
+      <button id="print-btn" class="btn btn-primary" type="button" disabled>打印</button>
+      <ul id="queue-list" class="queue-list" aria-live="polite"></ul>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>打印任务</h2>
+        <span class="hint">最近 {{ job_limit }} 条，自动刷新</span>
+      </div>
+      <table class="jobs">
+        <thead>
+          <tr><th>状态</th><th>文件</th><th>时间</th><th>来源</th><th><span class="visually-hidden">操作</span></th></tr>
+        </thead>
+        <tbody id="jobs"></tbody>
+      </table>
+      <p id="jobs-empty" class="empty">还没有打印任务</p>
+    </section>
+
+    <footer class="footer">LanPrint · 仅对本局域网提供打印服务 · <a href="{{ url_for('admin.index') }}">管理后台</a></footer>
+  </main>
+
+  <div id="auth-overlay" class="overlay" hidden>
+    <form id="auth-form" class="card auth-card">
+      <h2>请输入密码</h2>
+      {% if access_hint %}<p class="hint auth-hint">{{ access_hint }}</p>{% endif %}
+      <p class="hint">密码输入一次后会记在这台设备上。</p>
+      <input id="auth-code" type="password" autocomplete="off" placeholder="密码" required>
+      <p id="auth-error" class="error" hidden></p>
+      <button class="btn btn-primary" type="submit">确定</button>
+    </form>
+  </div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

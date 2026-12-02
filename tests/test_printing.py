@@ -1,0 +1,387 @@
+import io
+
+import pytest
+from conftest import make_config
+
+from lanprint import create_app, printing
+from lanprint.printing import (
+    ACCEPT_EXTENSIONS,
+    PrintError,
+    build_options,
+    classify,
+    clean_title,
+    decode_text,
+    is_blank_page,
+    print_stream,
+    trim_trailing_blank_pages,
+)
+
+PDF_HEAD = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n"
+ZIP_HEAD = b"PK\x03\x04\x14\x00\x06\x00"
+OLE_HEAD = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x00"
+
+
+# ------------------------------------------------------------------ 文件识别
+
+
+def test_content_wins_over_extension():
+    assert classify("扫描件.jpg", PDF_HEAD) == ("native", "pdf")
+    assert classify("report.pdf", PDF_HEAD) == ("native", "pdf")
+
+
+@pytest.mark.parametrize(
+    "filename,head",
+    [
+        ("方案.docx", ZIP_HEAD),
+        ("表格.xls", OLE_HEAD),
+        ("名单.csv", "姓名,部门\n".encode()),
+        ("文章.rtf", b"{\\rtf1\\ansi"),
+    ],
+)
+def test_office_documents(filename, head):
+    assert classify(filename, head)[0] == "office"
+
+
+@pytest.mark.parametrize("filename", ["便签.txt", "说明.md", "日志.log"])
+def test_plain_text(filename):
+    assert classify(filename, "你好\n".encode("gbk"))[0] == "text"
+
+
+@pytest.mark.parametrize(
+    "filename,head",
+    [
+        ("setup.exe", b"MZ\x90\x00\x03"),
+        ("archive.zip", ZIP_HEAD),
+        ("book.epub", ZIP_HEAD),
+        ("tool.msi", OLE_HEAD),
+        ("photo.jpg", b"MZ\x90\x00"),
+        ("noext", b"hello"),
+        # OOXML 一定是 ZIP 容器；不拦的话 LibreOffice 会把它当文本打出一页乱码
+        ("fake.docx", b"MZ\x90\x00\x03"),
+        ("fake.xlsx", b"col1,col2\n"),
+    ],
+)
+def test_rejects_disguised_or_unknown_files(filename, head):
+    with pytest.raises(PrintError):
+        classify(filename, head)
+
+
+@pytest.mark.parametrize(
+    "filename,head",
+    [("照片.jpg", b"\xff\xd8\xff\xe0"), ("截图.png", b"\x89PNG\r\n\x1a\n"), ("扫描.bmp", b"BM\x00\x00")],
+)
+def test_images_are_rejected(filename, head):
+    with pytest.raises(PrintError, match="不支持图片"):
+        classify(filename, head)
+    assert not {"jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff"} & set(ACCEPT_EXTENSIONS)
+
+
+def test_legacy_office_extensions_accept_any_content():
+    # 很多业务系统导出的 .xls 其实是 HTML 表格，LibreOffice 认扩展名就能打开，不能按魔数收紧
+    assert classify("导出数据.xls", b"<html><table><tr><td>1</td></tr></table></html>")[0] == "office"
+
+
+# ------------------------------------------------------------------ 文本与标题
+
+
+def test_decode_text_common_encodings():
+    assert decode_text("中文 UTF-8\n".encode("utf-8")) == "中文 UTF-8\n"
+    assert decode_text(b"\xef\xbb\xbf" + "带 BOM".encode("utf-8")) == "带 BOM"
+    assert decode_text("中文 GBK\n".encode("gbk")) == "中文 GBK\n"
+    assert decode_text("中文 UTF-16\n".encode("utf-16")) == "中文 UTF-16\n"
+
+
+def test_decode_text_rejects_binary_and_empty():
+    with pytest.raises(PrintError):
+        decode_text(bytes(range(256)) * 4)
+    with pytest.raises(PrintError):
+        decode_text(b"")
+
+
+def test_clean_title():
+    assert clean_title(r"C:\fakepath\报表.docx") == "报表.docx"
+    assert clean_title("a\nb\x00c.pdf") == "abc.pdf"
+    assert clean_title("") == "未命名文件"
+
+
+def test_clean_title_is_truncated_on_character_boundary():
+    title = clean_title("很" * 300 + ".pdf")
+    assert len(title.encode()) <= 200
+    # 截断不能切坏多字节字符
+    title.encode().decode("utf-8")
+
+
+# ------------------------------------------------------------------ 打印参数
+
+
+def test_default_options():
+    assert build_options("1", "", "1", "all") == {"copies": "1"}
+    assert build_options("1", "", "1", "") == {"copies": "1"}
+
+
+@pytest.mark.parametrize("page_set", ["odd", "even"])
+def test_page_set_is_passed_to_cups(page_set):
+    assert build_options("1", "", "1", page_set)["page-set"] == page_set
+
+
+def test_page_ranges_are_normalized():
+    options = build_options("2", " 5-3 , 7 , 9-9 ", "4", "even")
+    assert options == {"copies": "2", "page-ranges": "3-5,7,9", "number-up": "4", "page-set": "even"}
+
+
+@pytest.mark.parametrize(
+    "copies,ranges,n_up,page_set",
+    [
+        ("0", "", "1", "all"),
+        ("100", "", "1", "all"),
+        ("abc", "", "1", "all"),
+        ("1", "a", "1", "all"),
+        ("1", "0", "1", "all"),
+        ("1", "1-", "1", "all"),
+        ("1", "", "3", "all"),
+        ("1", "", "1", "both"),
+    ],
+)
+def test_rejects_bad_options(copies, ranges, n_up, page_set):
+    with pytest.raises(PrintError):
+        build_options(copies, ranges, n_up, page_set)
+
+
+# -------------------------------------------------------------------- 空白页
+
+
+def page_image(*boxes):
+    """一张 50 dpi 的 A4 白纸（414×585 像素），上面画几个黑块。"""
+    image_module, draw_module = pytest.importorskip("PIL.Image"), pytest.importorskip("PIL.ImageDraw")
+    image = image_module.new("L", (414, 585), 255)
+    draw = draw_module.Draw(image)
+    for box in boxes:
+        draw.rectangle(box, fill=0)
+    return image
+
+
+def test_pure_white_page_is_blank():
+    assert is_blank_page(page_image())
+
+
+@pytest.mark.parametrize("page_number", [(204, 560, 209, 568), (200, 572, 214, 580)])
+def test_footer_with_only_a_page_number_is_blank(page_number):
+    assert is_blank_page(page_image(page_number))
+
+
+def test_page_number_must_be_centered():
+    assert not is_blank_page(page_image((10, 560, 15, 568)))
+
+
+def test_page_number_must_be_a_single_short_line():
+    assert not is_blank_page(page_image((200, 545, 210, 583)))
+    assert not is_blank_page(page_image((40, 560, 374, 568)))
+
+
+def test_any_body_content_keeps_the_page():
+    body = (60, 60, 350, 70)
+    assert not is_blank_page(page_image(body))
+    assert not is_blank_page(page_image(body, (204, 560, 209, 568)))
+    # 正文就在页面最顶上（页边距很窄的文档）也不能当成空白
+    assert not is_blank_page(page_image((60, 2, 350, 12)))
+
+
+def test_scanned_noise_is_not_blank():
+    speckles = [(5, 5, 8, 8), (400, 10, 405, 14), (10, 570, 14, 574), (200, 300, 203, 303)]
+    assert not is_blank_page(page_image(*speckles))
+
+
+def blank_pdf(tmp_path, pages):
+    pypdf = pytest.importorskip("pypdf")
+    writer = pypdf.PdfWriter()
+    for _ in range(pages):
+        writer.add_blank_page(width=595, height=842)
+    path = tmp_path / f"doc-{pages}.pdf"
+    with path.open("wb") as out:
+        writer.write(out)
+    return path
+
+
+def page_count(path):
+    import pypdf
+
+    return len(pypdf.PdfReader(str(path)).pages)
+
+
+def test_trim_removes_only_trailing_blank_pages(tmp_path, monkeypatch):
+    pdf = blank_pdf(tmp_path, 5)
+    content, blank = page_image((60, 60, 350, 500)), page_image()
+    # 第 2 页是夹在中间的空白页，不能动
+    pages = {1: content, 2: blank, 3: content, 4: blank, 5: blank}
+    monkeypatch.setattr(printing, "_render_page", lambda path, page, workdir: pages[page])
+
+    result, removed = trim_trailing_blank_pages(pdf, tmp_path)
+
+    assert removed == 2
+    assert page_count(result) == 3
+
+
+def test_trim_leaves_document_untouched_when_last_page_has_content(tmp_path, monkeypatch):
+    pdf = blank_pdf(tmp_path, 3)
+    monkeypatch.setattr(printing, "_render_page", lambda path, page, workdir: page_image((10, 10, 300, 300)))
+
+    result, removed = trim_trailing_blank_pages(pdf, tmp_path)
+
+    assert (result, removed) == (pdf, 0)
+
+
+def test_trim_never_empties_a_document(tmp_path, monkeypatch):
+    pdf = blank_pdf(tmp_path, 4)
+    monkeypatch.setattr(printing, "_render_page", lambda path, page, workdir: page_image())
+
+    result, removed = trim_trailing_blank_pages(pdf, tmp_path)
+
+    assert removed == 3
+    assert page_count(result) == 1
+
+
+def test_trim_stops_at_a_page_that_cannot_be_rendered(tmp_path, monkeypatch):
+    pdf = blank_pdf(tmp_path, 3)
+
+    def render(path, page, workdir):
+        if page != 3:
+            raise RuntimeError("pdftoppm missing")
+        return page_image()
+
+    monkeypatch.setattr(printing, "_render_page", render)
+
+    result, removed = trim_trailing_blank_pages(pdf, tmp_path)
+
+    # 第 3 页确认是空白，往上一页渲染失败就不再继续，只去掉已经确认的那一页
+    assert removed == 1
+    assert page_count(result) == 2
+
+
+def test_trim_skips_broken_pdf(tmp_path, monkeypatch):
+    def unexpected(path, page, workdir):
+        raise AssertionError("损坏的 PDF 不应该被渲染")
+
+    monkeypatch.setattr(printing, "_render_page", unexpected)
+    broken = tmp_path / "broken.pdf"
+    broken.write_bytes(b"%PDF-1.7\nnot really a pdf")
+
+    assert trim_trailing_blank_pages(broken, tmp_path) == (broken, 0)
+
+
+# ------------------------------------------------------------------ 完整提交流程
+
+
+def test_print_stream_normalizes_text(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_submit(path, title, options, printer):
+        seen.update(text=path.read_text(encoding="utf-8"), title=title, options=options)
+        return 42
+
+    monkeypatch.setattr(printing, "submit", fake_submit)
+    data = io.BytesIO("中文 GBK\r\n\f\f\n".encode("gbk"))
+
+    result = print_stream(data, "便签.txt", {}, make_config(tmp_path), "10.0.0.1")
+
+    assert result == {"job_id": 42, "title": "便签.txt", "blank_pages_removed": 0}
+    # 结尾的换行和换页符被去掉，免得多打出一张空白页
+    assert seen == {"text": "中文 GBK", "title": "便签.txt", "options": {"copies": "1"}}
+    # 临时文件必须清理掉
+    assert list((tmp_path / "spool").iterdir()) == []
+
+
+def test_print_stream_trims_converted_office_document(tmp_path, monkeypatch):
+    converted = []
+    trimmed = []
+
+    def fake_convert(src, profile_dir, outdir, timeout):
+        converted.append(src.name)
+        pdf = outdir / "document.pdf"
+        pdf.write_bytes(PDF_HEAD)
+        return pdf
+
+    def fake_trim(path, workdir):
+        trimmed.append(path.name)
+        return path, 1
+
+    monkeypatch.setattr(printing, "office_to_pdf", fake_convert)
+    monkeypatch.setattr(printing, "trim_trailing_blank_pages", fake_trim)
+    monkeypatch.setattr(printing, "submit", lambda path, title, options, printer: 7)
+
+    result = print_stream(io.BytesIO(ZIP_HEAD), "表格.XLSX", {}, make_config(tmp_path), "10.0.0.1")
+
+    assert converted == ["document.xlsx"]
+    assert trimmed == ["document.pdf"]
+    assert result == {"job_id": 7, "title": "表格.XLSX", "blank_pages_removed": 1}
+
+
+def test_print_stream_trims_uploaded_pdf(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_trim(path, workdir):
+        # 临时文件在提交后就会被删掉，要在这里读
+        seen["bytes"] = path.read_bytes()
+        return path, 0
+
+    monkeypatch.setattr(printing, "trim_trailing_blank_pages", fake_trim)
+    monkeypatch.setattr(printing, "submit", lambda path, title, options, printer: 8)
+
+    result = print_stream(io.BytesIO(PDF_HEAD + b"rest"), "报告.pdf", {}, make_config(tmp_path), "")
+
+    assert seen["bytes"] == PDF_HEAD + b"rest"
+    assert result["blank_pages_removed"] == 0
+
+
+def test_print_stream_passes_page_set(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_submit(path, title, options, printer):
+        seen["options"] = options
+        return 8
+
+    monkeypatch.setattr(printing, "trim_trailing_blank_pages", lambda path, workdir: (path, 0))
+    monkeypatch.setattr(printing, "submit", fake_submit)
+
+    print_stream(io.BytesIO(PDF_HEAD), "报告.pdf", {"page_set": "odd", "copies": "2"}, make_config(tmp_path), "")
+
+    assert seen["options"] == {"copies": "2", "page-set": "odd"}
+
+
+def test_print_stream_rejects_empty_file(tmp_path):
+    with pytest.raises(PrintError):
+        print_stream(io.BytesIO(b""), "x.pdf", {}, make_config(tmp_path), "")
+
+
+def test_print_stream_rejects_images(tmp_path):
+    with pytest.raises(PrintError, match="不支持图片"):
+        print_stream(io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"\x00" * 20), "截图.png", {}, make_config(tmp_path), "")
+
+
+# ---------------------------------------------------------------------- Web 接口
+
+
+def test_index_page_is_public_but_api_needs_access_password(tmp_path):
+    app = create_app(make_config(tmp_path, access_code="1234", access_hint="密码同办公网密码"))
+    client = app.test_client()
+
+    page = client.get("/")
+    assert page.status_code == 200
+    assert "密码同办公网密码" in page.get_data(as_text=True)
+    assert 'data-auth-required="1"' in page.get_data(as_text=True)
+    assert client.get("/healthz").status_code == 200
+    assert client.post("/api/print", data={}).status_code == 401
+    assert client.get("/api/status", headers={"X-LanPrint-Code": "0000"}).status_code == 401
+    # 密码正确后能进入业务逻辑；这里没有 CUPS，所以不是 200，但绝不是 401
+    assert client.get("/api/status", headers={"X-LanPrint-Code": "1234"}).status_code != 401
+
+
+def test_upload_over_limit_is_rejected(tmp_path):
+    app = create_app(make_config(tmp_path, max_file_mb=1))
+    too_big = io.BytesIO(b"x" * (1024 * 1024 + 1))
+
+    res = app.test_client().post(
+        "/api/print", data={"file": (too_big, "big.pdf")}, content_type="multipart/form-data"
+    )
+
+    assert res.status_code == 413
+    assert "1 MB" in res.get_json()["error"]

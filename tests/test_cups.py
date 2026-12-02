@@ -1,0 +1,99 @@
+import pytest
+from conftest import make_config
+
+from lanprint import printing
+from lanprint.printing import PrintError, cancel_job, clear_jobs, delete_job, printer_status, recent_jobs, submit
+
+
+def test_recent_jobs_requests_job_id_and_normalizes_reasons(fake_cups):
+    fake_cups["jobs"] = {
+        1: {"job-id": 1, "job-name": "a.pdf", "job-state": 9, "job-state-reasons": "job-completed-successfully",
+            "time-at-creation": 100, "job-impressions-completed": 2, "job-k-octets": 3},
+        2: {"job-id": 2, "job-name": "b.pdf", "job-state": 5,
+            "job-state-reasons": ["job-printing", "job-fetchable"], "time-at-creation": 200},
+    }
+    printing.remember(2, "192.168.110.23")
+    printing.remember(3, "192.168.110.99")
+
+    jobs = recent_jobs()
+
+    assert "job-id" in fake_cups["jobs_query"]["requested_attributes"]
+    assert [job["id"] for job in jobs] == [2, 1]
+    assert jobs[0]["reasons"] == ["job-printing", "job-fetchable"]
+    assert jobs[0]["client"] == "192.168.110.23"
+    assert jobs[0]["state_label"] == "打印中"
+    assert jobs[0]["badge"] == "run"
+    assert jobs[1] == {
+        "id": 1, "title": "a.pdf", "state": 9, "state_label": "已完成", "badge": "ok",
+        "reasons": ["job-completed-successfully"], "message": "", "pages": 2, "created": 100,
+        "size": 3 * 1024, "client": "",
+    }
+    # 任务 3 已经不在 CUPS 里，它附带的来源信息也一并清掉；任务 2 还在，保留
+    assert printing.lookup(3) == {}
+    assert printing.lookup(2) == {"client": "192.168.110.23"}
+
+
+def test_printer_status_handles_list_valued_reasons(fake_cups):
+    fake_cups["printer"] = {
+        "printer-state": 5, "printer-state-reasons": ["media-empty", "offline"],
+        "printer-state-message": "", "printer-info": "HP Laser 105a (USB)", "printer-is-accepting-jobs": True,
+    }
+
+    assert printer_status("queue") == {
+        "name": "queue", "label": "HP Laser 105a (USB)", "state": 5, "state_label": "已停止", "badge": "bad",
+        "reasons": ["media-empty", "offline"], "message": "", "accepting": True,
+    }
+
+
+def test_printer_status_drops_the_none_reason(fake_cups):
+    fake_cups["printer"] = {"printer-state": 3, "printer-state-reasons": ["none"]}
+
+    assert printer_status(None)["reasons"] == []
+    assert printer_status(None)["badge"] == "ok"
+
+
+def test_printer_status_reports_missing_queue(fake_cups):
+    with pytest.raises(PrintError) as exc:
+        printer_status("nope")
+    assert exc.value.status == 503
+
+
+def test_submit_passes_title_and_options_to_cups(fake_cups, tmp_path):
+    doc = tmp_path / "doc.pdf"
+    doc.write_bytes(b"%PDF-1.7")
+
+    assert submit(doc, "报表.pdf", {"copies": "2", "page-set": "odd"}, "queue") == 99
+    assert fake_cups["printed"] == {
+        "printer": "queue", "filename": str(doc), "title": "报表.pdf", "options": {"copies": "2", "page-set": "odd"},
+    }
+
+
+def test_cancel_unknown_job_is_reported_as_not_found(fake_cups):
+    with pytest.raises(PrintError) as exc:
+        cancel_job(123)
+    assert (exc.value.status, str(exc.value)) == (404, "任务不存在或已经结束")
+
+
+def test_delete_job_purges_the_record(fake_cups):
+    fake_cups["jobs"] = {7: {"job-id": 7, "job-state": 9}}
+
+    delete_job(7)
+
+    assert fake_cups["cancelled"] == [(7, True)]
+    assert 7 not in fake_cups["jobs"]
+
+
+def test_clear_jobs_removes_every_record(fake_cups):
+    fake_cups["jobs"] = {1: {"job-id": 1}, 2: {"job-id": 2}, 3: {"job-id": 3}}
+    printing.remember(1, "10.0.0.1")
+
+    assert clear_jobs() == 3
+    assert fake_cups["jobs"] == {}
+    assert printing.lookup(1) == {}
+
+
+def test_cups_unreachable_is_reported(fake_cups):
+    fake_cups["down"] = True
+    with pytest.raises(PrintError) as exc:
+        recent_jobs()
+    assert exc.value.status == 503
