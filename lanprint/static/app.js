@@ -30,16 +30,26 @@
     "job-completed-with-errors": "打印过程中出错",
     "job-completed-with-warnings": "打印完成，但有警告",
   };
+  // 页码范围的写法，和服务器上校验用的是同一条规则
+  const RANGE_ITEM = /^(\d{1,5})(?:\s*-\s*(\d{1,5}))?$/;
+  // 页面显示不出来时按 A4 的比例先占位
+  const FALLBACK_RATIO = [595, 842];
 
   const els = {
     dropzone: $("dropzone"),
     fileInput: $("file-input"),
     copies: $("copies"),
     ranges: $("page-ranges"),
-    nup: $("number-up"),
-    pageSet: $("page-set"),
     printBtn: $("print-btn"),
     queue: $("queue-list"),
+    previewCard: $("preview-card"),
+    previewList: $("preview-list"),
+    viewer: $("viewer"),
+    viewerImg: $("viewer-img"),
+    viewerCaption: $("viewer-caption"),
+    viewerPrev: $("viewer-prev"),
+    viewerNext: $("viewer-next"),
+    viewerClose: $("viewer-close"),
     printerName: $("printer-name"),
     printerState: $("printer-state"),
     note: $("printer-note"),
@@ -51,11 +61,17 @@
     authError: $("auth-error"),
   };
 
-  let queue = []; // 已选、等待提交的文件
+  // 每一项是 { file, status, preview, pending, error, section, figures, urls }。
+  // preview 是服务器返回的预览信息，pending 是还没完成的预览请求，urls 是图片占用的 blob 地址
+  let queue = [];
   let busy = false;
   let printerReady = false;
   let refreshing = false;
   let timer = null;
+  let wantsPrint = false; // 因为密码不对而中断的打印，输完密码接着打
+  let viewerItem = null;
+  let viewerPage = 0;
+  const owners = new WeakMap(); // 缩略图 <img> -> 它所属的文件
 
   // ------------------------------------------------------------------ 访问密码
 
@@ -78,22 +94,271 @@
     return err;
   }
 
+  // 服务器明确说明了原因的错误（文件不支持、转换失败、参数不对……）记在 err.server 上。
+  // 预览和打印走的是同一套处理，这种错再试一次结果也一样
+  function requestError(status, data) {
+    const err = new Error(data.error || `请求失败（HTTP ${status}）`);
+    err.server = status < 500 && Object.keys(data).length > 0;
+    return err;
+  }
+
   async function api(path, options = {}) {
     const headers = Object.assign({}, options.headers);
     if (accessCode()) headers["X-LanPrint-Code"] = accessCode();
     const res = await fetch(path, Object.assign({}, options, { headers }));
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) throw authError(data.error);
-    if (!res.ok) throw new Error(data.error || `请求失败（HTTP ${res.status}）`);
+    if (!res.ok) throw requestError(res.status, data);
     return data;
   }
 
-  // ------------------------------------------------------------------ 提交打印
+  function postForm(url, form, status, waiting) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", url);
+      if (accessCode()) xhr.setRequestHeader("X-LanPrint-Code", accessCode());
+      xhr.upload.onprogress = (event) => {
+        if (event.lengthComputable) setStatus(status, `上传 ${Math.round((event.loaded / event.total) * 100)}%`);
+      };
+      xhr.upload.onload = () => setStatus(status, waiting);
+      xhr.onload = () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText);
+        } catch (err) {
+          // 不是 JSON 时按错误处理
+        }
+        if (xhr.status === 401) reject(authError(data.error));
+        else if (xhr.status >= 300) reject(requestError(xhr.status, data));
+        else resolve(data);
+      };
+      xhr.onerror = () => reject(new Error("网络错误，上传中断"));
+      xhr.send(form);
+    });
+  }
+
+  // ---------------------------------------------------------------------- 预览
 
   function setStatus(el, text, kind) {
     el.textContent = text;
     el.className = `status${kind ? ` ${kind}` : ""}`;
   }
+
+  // 选好文件就先上传并转换。预览和打印用的是服务器上同一份结果：点打印时只是把它交给打印机，
+  // 不用再上传、再转换一遍，所以预览里看到的就是打出来的样子
+  function addFiles(fileList) {
+    const files = Array.from(fileList);
+    if (!files.length || busy) return;
+    // 换了文件，旧文件的预览就没用了，让服务器删掉
+    for (const item of queue) {
+      if (item.preview) api(`/api/previews/${item.preview.id}`, { method: "DELETE" }).catch(() => {});
+      for (const url of item.urls) URL.revokeObjectURL(url);
+    }
+    if (els.viewer.open) els.viewer.close();
+    els.queue.replaceChildren();
+    els.previewList.replaceChildren();
+    els.previewCard.hidden = true;
+    queue = files.map((file) => {
+      const row = document.createElement("li");
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = file.name;
+      const status = document.createElement("span");
+      status.className = "status";
+      status.textContent = formatSize(file.size);
+      row.append(name, status);
+      els.queue.append(row);
+      return { file, status, preview: null, pending: null, error: null, section: null, figures: [], urls: new Set() };
+    });
+    for (const item of queue) startPreview(item);
+    updateButtons();
+  }
+
+  function startPreview(item) {
+    const form = new FormData();
+    form.append("file", item.file, item.file.name);
+    setStatus(item.status, formatSize(item.file.size));
+    item.error = null;
+    item.pending = postForm("/api/previews", form, item.status, "转换中…")
+      .then((preview) => {
+        item.preview = preview;
+        renderPreview(item);
+      })
+      .catch((err) => {
+        item.error = err;
+      })
+      .finally(() => {
+        item.pending = null;
+        showPreviewState(item);
+      });
+    return item.pending;
+  }
+
+  function showPreviewState(item) {
+    if (item.error) {
+      setStatus(item.status, item.error.auth ? "等输入密码后继续" : item.error.message, item.error.auth ? "" : "bad");
+    } else if (item.preview) {
+      setStatus(item.status, item.preview.pages ? `${item.preview.pages} 页` : "没有预览，可以直接打印");
+    }
+  }
+
+  function pageUrl(preview, page, large) {
+    return `/api/previews/${preview.id}/pages/${page}${large ? "?size=large" : ""}`;
+  }
+
+  function note(text, kind = "info") {
+    const paragraph = document.createElement("p");
+    paragraph.className = `preview-note ${kind}`;
+    paragraph.textContent = text;
+    return paragraph;
+  }
+
+  function renderPreview(item) {
+    const preview = item.preview;
+    const section = document.createElement("section");
+    section.className = "preview-doc";
+    item.section = section;
+
+    const head = document.createElement("div");
+    head.className = "preview-head";
+    const name = document.createElement("h3");
+    name.textContent = preview.title;
+    const summary = document.createElement("p");
+    summary.className = "preview-summary";
+    item.summary = summary;
+    head.append(name, summary);
+    section.append(head);
+    if (preview.blank_pages_removed) section.append(note(`已去掉末尾 ${preview.blank_pages_removed} 页空白页`));
+    if (preview.layout_warning) section.append(note(preview.layout_warning, "warning"));
+
+    if (preview.pages) {
+      // 页面的宽高先告诉浏览器，图片还没出来时占位就是对的，版面不会跳
+      const sizes = preview.page_sizes || Array.from({ length: preview.pages }, () => FALLBACK_RATIO);
+      const grid = document.createElement("div");
+      grid.className = `preview-grid pages-${Math.min(sizes.length, 2)}`;
+      sizes.forEach(([width, height], index) => {
+        const figure = document.createElement("figure");
+        figure.className = "preview-page";
+        const img = document.createElement("img");
+        img.alt = "";
+        img.decoding = "async";
+        img.style.aspectRatio = `${width} / ${height}`;
+        img.dataset.url = pageUrl(preview, index + 1, false);
+        owners.set(img, item);
+        pageObserver.observe(img);
+        const caption = document.createElement("figcaption");
+        caption.textContent = `第 ${index + 1} 页`;
+        figure.append(img, caption);
+        figure.addEventListener("click", () => openViewer(item, index + 1));
+        grid.append(figure);
+        item.figures.push(figure);
+      });
+      section.append(grid);
+    } else {
+      section.append(note("这个文件没有预览，确认无误后可以直接打印"));
+    }
+
+    els.previewList.append(section);
+    els.previewCard.hidden = false;
+    refreshSelection();
+  }
+
+  function removePreview(item) {
+    if (item.section) item.section.remove();
+    item.section = null;
+    item.figures = [];
+    for (const url of item.urls) URL.revokeObjectURL(url);
+    item.urls.clear();
+    item.preview = null;
+    if (viewerItem === item && els.viewer.open) els.viewer.close();
+    els.previewCard.hidden = !els.previewList.childElementCount;
+  }
+
+  // 缩略图等到快滚进屏幕时再加载，几十页的文档不会一上来就全部下载
+  const pageObserver = new IntersectionObserver((entries) => {
+    for (const entry of entries) {
+      if (!entry.isIntersecting) continue;
+      pageObserver.unobserve(entry.target);
+      loadThumbnail(entry.target);
+    }
+  }, { rootMargin: "600px 0px" });
+
+  async function fetchPageImage(url) {
+    const headers = {};
+    if (accessCode()) headers["X-LanPrint-Code"] = accessCode();
+    const res = await fetch(url, { headers });
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      if (res.status === 401) throw authError(data.error);
+      throw requestError(res.status, data);
+    }
+    return URL.createObjectURL(await res.blob());
+  }
+
+  function loadThumbnail(img) {
+    fetchPageImage(img.dataset.url)
+      .then((url) => {
+        owners.get(img).urls.add(url);
+        img.src = url;
+        img.alt = img.parentElement.querySelector("figcaption").textContent;
+      })
+      .catch((err) => {
+        if (!err.auth) img.alt = "加载失败";
+      });
+  }
+
+  // ------------------------------------------------------------ 哪些页会打印
+  // 规则和服务器上选页的规则（PrintSpec.selected_pages）一致：
+  // 页码从小到大，重复的和超出总页数的都不要；页码留空就是全部。
+
+  // 返回页码范围的数组；格式不对时返回 null，这时不做标记，提交时由服务器报错
+  function parseRanges(text) {
+    if (!text.trim()) return [];
+    const ranges = [];
+    for (const part of text.split(",")) {
+      const match = RANGE_ITEM.exec(part.trim());
+      if (!match) return null;
+      const first = Number(match[1]);
+      const last = Number(match[2] || match[1]);
+      if (first === 0 || last === 0) return null;
+      ranges.push([Math.min(first, last), Math.max(first, last)]);
+    }
+    return ranges;
+  }
+
+  function planPages(ranges, total) {
+    const pages = new Set();
+    if (!ranges.length) {
+      for (let page = 1; page <= total; page++) pages.add(page);
+      return pages;
+    }
+    for (const [low, high] of ranges) {
+      for (let page = low; page <= Math.min(high, total); page++) pages.add(page);
+    }
+    return pages;
+  }
+
+  function describe(pages, total) {
+    if (pages.size === 0) return "按现在的页码没有可打印的页，请检查页码";
+    if (pages.size === total) return `共 ${total} 页`;
+    return `将打印 ${pages.size} 页，变暗的页不打印`;
+  }
+
+  // 改了页码之后，重新标出不打印的页
+  function refreshSelection() {
+    const ranges = parseRanges(els.ranges.value);
+    for (const item of queue) {
+      if (!item.preview || !item.preview.pages) continue;
+      const total = item.preview.pages;
+      const pages = ranges && planPages(ranges, total);
+      item.summary.textContent = describe(pages, total);
+      item.figures.forEach((figure, index) => {
+        figure.classList.toggle("skipped", pages !== null && !pages.has(index + 1));
+      });
+    }
+  }
+
+  // ------------------------------------------------------------------ 提交打印
 
   // 提交成功后，把“排版可能有出入”这类提醒单独放一行，别混在任务号里
   function setSubmitted(status, headline, warning) {
@@ -107,86 +372,114 @@
     }
   }
 
-  function addFiles(fileList) {
-    const files = Array.from(fileList);
-    if (!files.length || busy) return;
-    els.queue.replaceChildren();
-    queue = files.map((file) => {
-      const row = document.createElement("li");
-      const name = document.createElement("span");
-      name.className = "name";
-      name.textContent = file.name;
-      const status = document.createElement("span");
-      status.className = "status";
-      status.textContent = formatSize(file.size);
-      row.append(name, status);
-      els.queue.append(row);
-      return { file, status };
-    });
-    updateButtons();
+  function printForm(fields) {
+    const form = new FormData();
+    form.append("copies", els.copies.value);
+    form.append("page_ranges", els.ranges.value);
+    for (const [name, value] of Object.entries(fields)) form.append(name, value);
+    return form;
   }
 
-  function upload(file, status) {
-    return new Promise((resolve, reject) => {
-      const form = new FormData();
-      form.append("file", file, file.name);
-      form.append("copies", els.copies.value);
-      form.append("page_ranges", els.ranges.value);
-      form.append("number_up", els.nup.value);
-      form.append("page_set", els.pageSet.value);
-
-      const xhr = new XMLHttpRequest();
-      xhr.open("POST", "/api/print");
-      if (accessCode()) xhr.setRequestHeader("X-LanPrint-Code", accessCode());
-      xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) setStatus(status, `上传 ${Math.round((event.loaded / event.total) * 100)}%`);
-      };
-      xhr.onload = () => {
-        let data = {};
-        try {
-          data = JSON.parse(xhr.responseText);
-        } catch (err) {
-          // 不是 JSON 时按错误处理
-        }
-        if (xhr.status === 401) reject(authError(data.error));
-        else if (xhr.status >= 300) reject(new Error(data.error || `请求失败（HTTP ${xhr.status}）`));
-        else resolve(data);
-      };
-      xhr.onerror = () => reject(new Error("网络错误，上传中断"));
-      xhr.send(form);
-    });
+  // 预览没做成时走这里，按以前的办法直接上传打印。服务器已经明确说过不行的文件
+  // （格式不支持、转换失败……）不再试：打印和预览是同一套处理，结果一样
+  async function printDirectly(item) {
+    if (item.error && item.error.server) throw item.error;
+    const form = printForm({});
+    form.append("file", item.file, item.file.name);
+    return postForm("/api/print", form, item.status, "转换中…");
   }
 
   async function printAll() {
     if (busy || !queue.length) return;
     busy = true;
     updateButtons();
-    let needAuth = false;
+    let stoppedAt = -1;
     for (let i = 0; i < queue.length; i++) {
       const item = queue[i];
       try {
-        const result = await upload(item.file, item.status);
+        if (item.pending) {
+          setStatus(item.status, "等转换完成…");
+          await item.pending;
+        }
+        if (item.error && item.error.auth) throw item.error;
+        const result = item.preview
+          ? await api("/api/print", { method: "POST", body: printForm({ preview_id: item.preview.id }) })
+          : await printDirectly(item);
         const trimmed = result.blank_pages_removed ? `（已去掉末尾 ${result.blank_pages_removed} 页空白页）` : "";
         setSubmitted(item.status, `已提交 · 任务 #${result.job_id}${trimmed}`, result.layout_warning);
+        removePreview(item);
       } catch (err) {
-        setStatus(item.status, err.message, "bad");
-        // 密码不对：输完密码后从这个文件起重新提交
+        // 密码不对：输完密码后从这个文件起继续
         if (err.auth) {
-          needAuth = true;
-          queue = queue.slice(i);
+          stoppedAt = i;
           break;
         }
+        setStatus(item.status, err.message, "bad");
       }
     }
     busy = false;
-    if (!needAuth) queue = [];
+    wantsPrint = stoppedAt >= 0;
+    queue = stoppedAt < 0 ? [] : queue.slice(stoppedAt);
     updateButtons();
     refresh();
+  }
+
+  // 输完密码后，把因为密码不对而没做成的预览重新做一遍；刚才要是点了打印，接着打
+  function resume() {
+    for (const item of queue) {
+      if (!item.preview && item.error && item.error.auth) startPreview(item);
+    }
+    if (!wantsPrint) return;
+    wantsPrint = false;
+    printAll();
   }
 
   function updateButtons() {
     els.printBtn.disabled = busy || !queue.length || !printerReady;
     els.printBtn.textContent = busy ? "正在提交…" : `打印${queue.length > 1 ? ` ${queue.length} 个文件` : ""}`;
+  }
+
+  // -------------------------------------------------------------------- 放大看
+
+  function openViewer(item, page) {
+    viewerItem = item;
+    showViewerPage(page);
+    els.viewer.showModal();
+  }
+
+  function showViewerPage(page) {
+    const item = viewerItem;
+    const figure = item.figures[page - 1];
+    const thumbnail = figure.querySelector("img");
+    viewerPage = page;
+    // 先用缩略图顶着，更清楚的大图到了再换上
+    if (thumbnail.src) els.viewerImg.src = thumbnail.src;
+    else els.viewerImg.removeAttribute("src");
+    els.viewerImg.alt = `第 ${page} 页`;
+    const skipped = figure.classList.contains("skipped");
+    els.viewerCaption.textContent = `第 ${page} 页 / 共 ${item.preview.pages} 页${skipped ? "（这一页不会打印）" : ""}`;
+    els.viewerPrev.disabled = page <= 1;
+    els.viewerNext.disabled = page >= item.preview.pages;
+
+    const request = pageUrl(item.preview, page, true);
+    item.largeRequest = request;
+    fetchPageImage(request)
+      .then((url) => {
+        // 用户已经翻到别的页或者关掉了，这张图就不用了
+        if (item.largeRequest !== request) return;
+        item.urls.add(url);
+        els.viewerImg.src = url;
+      })
+      .catch((err) => {
+        // 密码不对时要先关掉这个窗口，否则它挡在密码框前面
+        if (err.auth) els.viewer.close();
+      });
+  }
+
+  function stepViewer(offset) {
+    if (!viewerItem) return;
+    const page = viewerPage + offset;
+    if (page >= 1 && page <= viewerItem.preview.pages) showViewerPage(page);
   }
 
   // -------------------------------------------------------------------- 状态
@@ -325,12 +618,31 @@
     document.addEventListener(event, (event) => event.preventDefault());
   }
 
+  for (const event of ["input", "change"]) {
+    els.ranges.addEventListener(event, refreshSelection);
+  }
+
+  els.viewerPrev.addEventListener("click", () => stepViewer(-1));
+  els.viewerNext.addEventListener("click", () => stepViewer(1));
+  els.viewerClose.addEventListener("click", () => els.viewer.close());
+  // 点图片以外的空白处关闭；左右方向键翻页，Esc 由浏览器处理
+  els.viewer.addEventListener("click", (event) => {
+    if (event.target === els.viewer) els.viewer.close();
+  });
+  els.viewer.addEventListener("keydown", (event) => {
+    if (event.key === "ArrowLeft") stepViewer(-1);
+    if (event.key === "ArrowRight") stepViewer(1);
+  });
+  els.viewer.addEventListener("close", () => {
+    viewerItem = null;
+  });
+
   els.authForm.addEventListener("submit", (event) => {
     event.preventDefault();
     localStorage.setItem(CODE_KEY, els.authCode.value.trim());
     els.overlay.hidden = true;
     refresh();
-    printAll();
+    resume();
   });
 
   document.addEventListener("visibilitychange", () => {

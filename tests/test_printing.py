@@ -8,11 +8,11 @@ from lanprint import create_app, printing
 from lanprint.printing import (
     ACCEPT_EXTENSIONS,
     PrintError,
-    build_options,
     classify,
     clean_title,
     decode_text,
     is_blank_page,
+    parse_print_spec,
     print_stream,
     recorded_page_count,
     trim_trailing_blank_pages,
@@ -117,36 +117,28 @@ def test_clean_title_is_truncated_on_character_boundary():
 
 
 def test_default_options():
-    assert build_options("1", "", "1", "all") == {"copies": "1"}
-    assert build_options("1", "", "1", "") == {"copies": "1"}
-
-
-@pytest.mark.parametrize("page_set", ["odd", "even"])
-def test_page_set_is_passed_to_cups(page_set):
-    assert build_options("1", "", "1", page_set)["page-set"] == page_set
+    assert parse_print_spec("1", "").cups_options() == {"copies": "1"}
+    assert parse_print_spec("1", "  ").cups_options() == {"copies": "1"}
 
 
 def test_page_ranges_are_normalized():
-    options = build_options("2", " 5-3 , 7 , 9-9 ", "4", "even")
-    assert options == {"copies": "2", "page-ranges": "3-5,7,9", "number-up": "4", "page-set": "even"}
+    assert parse_print_spec("2", " 5-3 , 7 , 9-9 ").cups_options() == {"copies": "2", "page-ranges": "3-5,7,9"}
 
 
 @pytest.mark.parametrize(
-    "copies,ranges,n_up,page_set",
+    "copies,ranges",
     [
-        ("0", "", "1", "all"),
-        ("100", "", "1", "all"),
-        ("abc", "", "1", "all"),
-        ("1", "a", "1", "all"),
-        ("1", "0", "1", "all"),
-        ("1", "1-", "1", "all"),
-        ("1", "", "3", "all"),
-        ("1", "", "1", "both"),
+        ("0", ""),
+        ("100", ""),
+        ("abc", ""),
+        ("1", "a"),
+        ("1", "0"),
+        ("1", "1-"),
     ],
 )
-def test_rejects_bad_options(copies, ranges, n_up, page_set):
+def test_rejects_bad_options(copies, ranges):
     with pytest.raises(PrintError):
-        build_options(copies, ranges, n_up, page_set)
+        parse_print_spec(copies, ranges)
 
 
 # -------------------------------------------------------------------- 空白页
@@ -422,21 +414,6 @@ def test_print_stream_trims_uploaded_pdf(tmp_path, monkeypatch):
 
     assert seen["bytes"] == PDF_HEAD + b"rest"
     assert result["blank_pages_removed"] == 0
-
-
-def test_print_stream_passes_page_set(tmp_path, monkeypatch):
-    seen = {}
-
-    def fake_submit(path, title, options, printer):
-        seen["options"] = options
-        return 8
-
-    monkeypatch.setattr(printing, "trim_trailing_blank_pages", lambda path, workdir: (path, 0))
-    monkeypatch.setattr(printing, "submit", fake_submit)
-
-    print_stream(io.BytesIO(PDF_HEAD), "报告.pdf", {"page_set": "odd", "copies": "2"}, make_config(tmp_path), "")
-
-    assert seen["options"] == {"copies": "2", "page-set": "odd"}
 
 
 def test_print_stream_rejects_empty_file(tmp_path):

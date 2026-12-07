@@ -1,12 +1,16 @@
-"""文件识别、打印参数校验，以及经 pycups 提交、查询、删除打印任务。"""
+"""文件识别、打印参数校验、提交前的文件处理与预览，以及经 pycups 提交、查询、删除打印任务。"""
+import json
 import logging
 import re
+import secrets
 import shutil
 import subprocess
 import threading
+import time
 import unicodedata
 import uuid
 import zipfile
+from dataclasses import dataclass
 from pathlib import Path
 
 try:
@@ -28,9 +32,11 @@ class PrintError(Exception):
 
 
 MAX_COPIES = 99
-NUMBER_UP_CHOICES = (1, 2, 4, 6, 9)
-PAGE_SET_CHOICES = {"all", "odd", "even"}
 JOB_LIST_LIMIT = 50
+PREVIEW_TTL = 3600  # 预览用的文件在服务器上最多保留这么久（秒）
+PREVIEW_WIDTH = 1000  # 预览缩略图的宽度（像素）
+_PREVIEW_SWEEP_INTERVAL = 300  # 清理过期预览的最小间隔（秒）
+_PREVIEW_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
 # 页面上“选择文件”允许的类型。只收文档，不收图片
 ACCEPT_EXTENSIONS = (
@@ -296,8 +302,28 @@ def trim_trailing_blank_pages(pdf: Path, workdir: Path) -> tuple[Path, int]:
 # -------------------------------------------------------------------- 打印参数
 
 
-def build_options(copies: str, page_ranges: str, number_up: str, page_set: str) -> dict[str, str]:
-    """把表单参数整理成 CUPS 作业选项，不合法的值直接报错。"""
+@dataclass(frozen=True)
+class PrintSpec:
+    """页面上选的打印参数，已经校验过。"""
+
+    copies: int
+    ranges: tuple[tuple[int, int], ...]  # 页码范围（闭区间）
+
+    def cups_options(self) -> dict[str, str]:
+        options = {"copies": str(self.copies)}
+        if self.ranges:
+            options["page-ranges"] = ",".join(f"{low}-{high}" if low != high else str(low) for low, high in self.ranges)
+        return options
+
+    def selected_pages(self, total: int) -> list[int]:
+        """按页码范围算出哪些页会打印：从小到大，重复的和超出总页数的都不要。页码留空就是全部。"""
+        if not self.ranges:
+            return list(range(1, total + 1))
+        return sorted({page for low, high in self.ranges for page in range(low, min(high, total) + 1)})
+
+
+def parse_print_spec(copies: str, page_ranges: str) -> PrintSpec:
+    """校验表单里的打印参数，不合法的值直接报错。"""
     try:
         n_copies = int((copies or "1").strip())
     except ValueError:
@@ -314,28 +340,9 @@ def build_options(copies: str, page_ranges: str, number_up: str, page_set: str) 
             first, last = int(match.group(1)), int(match.group(2) or match.group(1))
             if first == 0 or last == 0:
                 raise PrintError("页码从 1 开始")
-            low, high = sorted((first, last))
-            ranges.append(str(low) if low == high else f"{low}-{high}")
+            ranges.append(tuple(sorted((first, last))))
 
-    try:
-        n_up = int(number_up or "1")
-    except ValueError:
-        raise PrintError("每张页数的取值不正确")
-    if n_up not in NUMBER_UP_CHOICES:
-        raise PrintError("一张纸打几页，只能是 1、2、4、6 或 9")
-
-    page_set = (page_set or "all").strip()
-    if page_set not in PAGE_SET_CHOICES:
-        raise PrintError("奇偶页选项不正确")
-
-    options = {"copies": str(n_copies)}
-    if ranges:
-        options["page-ranges"] = ",".join(ranges)
-    if n_up > 1:
-        options["number-up"] = str(n_up)
-    if page_set != "all":
-        options["page-set"] = page_set
-    return options
+    return PrintSpec(n_copies, tuple(ranges))
 
 
 # ------------------------------------------------------------------- CUPS 操作
@@ -459,8 +466,27 @@ def clear_jobs() -> int:
     return len(raw)
 
 
-def print_stream(stream, filename: str, form, cfg: Config, client: str) -> dict:
-    """保存并识别上传的文件，按需转换后交给 CUPS，返回任务号。"""
+# ----------------------------------------------------------- 提交前的处理与预览
+
+
+@dataclass(frozen=True)
+class Staged:
+    """已经处理好、随时可以交给 CUPS 的文件。"""
+
+    path: Path
+    workdir: Path
+    title: str
+    is_pdf: bool
+    pages: int | None  # PDF 的页数；读不出来是 None
+    blank_pages_removed: int
+    layout_warning: str
+
+
+def stage(stream, filename: str, cfg: Config) -> Staged:
+    """保存并识别上传的文件，按需转换、去掉末尾空白页。
+
+    这一步不碰打印机。预览和打印用的都是它的结果，所以预览里看到的就是要打印的文件。
+    """
     title = clean_title(filename)
     workdir = cfg.spool_dir / uuid.uuid4().hex
     workdir.mkdir(parents=True)
@@ -488,14 +514,178 @@ def print_stream(stream, filename: str, form, cfg: Config, client: str) -> dict:
         else:
             path = raw
 
-        options = build_options(
-            form.get("copies", "1"), form.get("page_ranges", ""),
-            form.get("number_up", "1"), form.get("page_set", "all"),
+        is_pdf = kind == "office" or ext == "pdf"
+        return Staged(
+            path, workdir, title, is_pdf, page_count(path) if is_pdf else None, blank_removed, warning,
         )
-        job_id = submit(path, title, options, cfg.printer)
-        remember(job_id, client)
-        return {
-            "job_id": job_id, "title": title, "blank_pages_removed": blank_removed, "layout_warning": warning,
-        }
-    finally:
+    except BaseException:
         shutil.rmtree(workdir, ignore_errors=True)
+        raise
+
+
+def _check_page_selection(staged: Staged, spec: PrintSpec) -> None:
+    """选的页码在文档里一页都没有时直接报错，不让一个什么都不打的任务排进队列。"""
+    if staged.is_pdf and staged.pages and not spec.selected_pages(staged.pages):
+        raise PrintError("所选的页码范围里没有可打印的页")
+
+
+def submit_staged(staged: Staged, form, cfg: Config, client: str) -> dict:
+    """按表单里的打印参数把暂存的文件交给 CUPS，返回任务号等信息。"""
+    spec = parse_print_spec(form.get("copies", "1"), form.get("page_ranges", ""))
+    _check_page_selection(staged, spec)
+    job_id = submit(staged.path, staged.title, spec.cups_options(), cfg.printer)
+    remember(job_id, client)
+    return {
+        "job_id": job_id, "title": staged.title,
+        "blank_pages_removed": staged.blank_pages_removed, "layout_warning": staged.layout_warning,
+    }
+
+
+def print_stream(stream, filename: str, form, cfg: Config, client: str) -> dict:
+    """收到文件立刻打印（不经过预览），返回任务号等信息。"""
+    staged = stage(stream, filename, cfg)
+    try:
+        return submit_staged(staged, form, cfg, client)
+    finally:
+        shutil.rmtree(staged.workdir, ignore_errors=True)
+
+
+# ------------------------------------------------------------------------ 预览
+
+
+def pdf_page_sizes(pdf: Path) -> list[list[float]] | None:
+    """每页显示出来的宽和高（磅）。页面用它先占好位置，图片加载出来时版面不会跳动。读不出来返回 None。"""
+    try:
+        from pypdf import PdfReader
+
+        sizes = []
+        for page in PdfReader(str(pdf)).pages:
+            box = page.cropbox
+            width, height = float(box.width), float(box.height)
+            if page.rotation % 180:
+                width, height = height, width
+            sizes.append([round(width, 1), round(height, 1)])
+        return sizes
+    except Exception:
+        return None
+
+
+_last_preview_sweep = 0.0
+
+
+def _previews_dir(cfg: Config) -> Path:
+    return cfg.spool_dir / "previews"
+
+
+def _sweep_previews(cfg: Config) -> None:
+    """删掉过期的预览。新建预览时顺带做，不用另起定时任务。"""
+    global _last_preview_sweep
+    now = time.monotonic()
+    if now - _last_preview_sweep < _PREVIEW_SWEEP_INTERVAL:
+        return
+    _last_preview_sweep = now
+    root = _previews_dir(cfg)
+    if not root.is_dir():
+        return
+    for directory in root.iterdir():
+        try:
+            expired = time.time() - (directory / "meta.json").stat().st_mtime > PREVIEW_TTL
+        except OSError:
+            expired = True  # 目录是整个改名过来的，缺了说明文件就只会是写到一半留下的
+        if expired:
+            shutil.rmtree(directory, ignore_errors=True)
+
+
+def _preview_record(preview_id: str, cfg: Config) -> tuple[Path, dict]:
+    # 编号会被拼进路径，先确认它就是自己生成的那个样子
+    if not _PREVIEW_ID.match(preview_id or ""):
+        raise PrintError("预览不存在或已过期，请重新选择文件", 404)
+    directory = _previews_dir(cfg) / preview_id
+    try:
+        meta = json.loads((directory / "meta.json").read_text(encoding="utf-8"))
+        if not (directory / meta["file"]).is_file():
+            raise OSError("暂存的文件不在了")
+    except (OSError, ValueError, KeyError):
+        raise PrintError("预览不存在或已过期，请重新选择文件", 404)
+    return directory, meta
+
+
+def create_preview(stream, filename: str, cfg: Config) -> dict:
+    """收下文件并准备好预览。文件留在服务器上，打印时直接用它，不再上传和转换一遍。"""
+    _sweep_previews(cfg)
+    staged = stage(stream, filename, cfg)
+    preview_id = secrets.token_urlsafe(16)
+    meta = {
+        "title": staged.title,
+        "file": staged.path.name,
+        "is_pdf": staged.is_pdf,
+        "pages": staged.pages,
+        "page_sizes": pdf_page_sizes(staged.path) if staged.pages else None,
+        "blank_pages_removed": staged.blank_pages_removed,
+        "layout_warning": staged.layout_warning,
+    }
+    try:
+        # 先写说明文件再把整个目录改名过去，别的请求看到的预览一定是完整的
+        (staged.workdir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+        _previews_dir(cfg).mkdir(exist_ok=True)
+        staged.workdir.rename(_previews_dir(cfg) / preview_id)
+    except OSError as exc:
+        shutil.rmtree(staged.workdir, ignore_errors=True)
+        raise PrintError(f"保存预览失败：{exc}", 507) from exc
+    return {"id": preview_id, **{key: value for key, value in meta.items() if key != "file"}}
+
+
+def render_pdf_page(pdf: Path, page: int, image: Path, width: int) -> None:
+    """把 PDF 的一页渲染成指定宽度的 PNG。先写临时文件再改名，同时请求同一页时不会读到半截图片。"""
+    scratch = image.with_name(f"{image.stem}.{uuid.uuid4().hex}.png")
+    try:
+        subprocess.run(
+            [
+                "pdftoppm", "-f", str(page), "-l", str(page), "-singlefile", "-cropbox", "-png",
+                "-scale-to-x", str(width), "-scale-to-y", "-1", str(pdf), str(scratch.with_suffix("")),
+            ],
+            check=True, stdin=subprocess.DEVNULL, capture_output=True, timeout=120,
+        )
+        scratch.replace(image)
+    except subprocess.TimeoutExpired:
+        raise PrintError("这一页渲染超时，请稍后重试", 504)
+    except subprocess.CalledProcessError:
+        raise PrintError("这一页渲染不出来，无法预览", 422)
+    except OSError:
+        raise PrintError("服务器没有安装 poppler-utils，无法生成预览", 503)
+    finally:
+        scratch.unlink(missing_ok=True)
+
+
+def preview_page(preview_id: str, page: int, cfg: Config, large: bool = False) -> Path:
+    """预览里某一页的图片。第一次访问时渲染，之后直接用渲染好的。"""
+    directory, meta = _preview_record(preview_id, cfg)
+    if not meta["is_pdf"] or not meta["pages"]:
+        raise PrintError("这个文件没有页面预览", 404)
+    if not 1 <= page <= meta["pages"]:
+        raise PrintError("没有这一页", 404)
+    width = PREVIEW_WIDTH * (2 if large else 1)
+    image = directory / "pages" / f"{page}-{width}.png"
+    if not image.is_file():
+        image.parent.mkdir(exist_ok=True)
+        render_pdf_page(directory / meta["file"], page, image, width)
+    return image
+
+
+def discard_preview(preview_id: str, cfg: Config) -> None:
+    """删掉预览。换文件、打印完成时都会调用，文件不会在服务器上多留。"""
+    if not _PREVIEW_ID.match(preview_id or ""):
+        return
+    shutil.rmtree(_previews_dir(cfg) / preview_id, ignore_errors=True)
+
+
+def print_preview(preview_id: str, form, cfg: Config, client: str) -> dict:
+    """打印一个预览过的文件。没提交成功时保留预览，改一下参数还能接着打。"""
+    directory, meta = _preview_record(preview_id, cfg)
+    staged = Staged(
+        directory / meta["file"], directory, meta["title"], meta["is_pdf"], meta["pages"],
+        meta["blank_pages_removed"], meta["layout_warning"],
+    )
+    result = submit_staged(staged, form, cfg, client)
+    shutil.rmtree(directory, ignore_errors=True)
+    return result

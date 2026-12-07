@@ -38,6 +38,8 @@ class FakeConnection:
         }
 
     def printFile(self, printer, filename, title, options):
+        if self.state.get("down"):
+            raise RuntimeError("connection refused")
         self.state["printed"] = dict(printer=printer, filename=filename, title=title, options=options)
         return 99
 

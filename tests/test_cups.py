@@ -62,9 +62,9 @@ def test_submit_passes_title_and_options_to_cups(fake_cups, tmp_path):
     doc = tmp_path / "doc.pdf"
     doc.write_bytes(b"%PDF-1.7")
 
-    assert submit(doc, "报表.pdf", {"copies": "2", "page-set": "odd"}, "queue") == 99
+    assert submit(doc, "报表.pdf", {"copies": "2", "page-ranges": "1-3"}, "queue") == 99
     assert fake_cups["printed"] == {
-        "printer": "queue", "filename": str(doc), "title": "报表.pdf", "options": {"copies": "2", "page-set": "odd"},
+        "printer": "queue", "filename": str(doc), "title": "报表.pdf", "options": {"copies": "2", "page-ranges": "1-3"},
     }
 
 

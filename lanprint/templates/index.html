@@ -23,7 +23,7 @@
       <label class="dropzone" id="dropzone" for="file-input">
         <input id="file-input" class="visually-hidden" type="file" multiple accept="{{ accept }}">
         <span class="dropzone-title"><strong>点击选择文件</strong>，或把文件拖到这里</span>
-        <span class="hint">支持 PDF、Word、Excel、PPT、文本，单个文件不超过 {{ max_file_mb }} MB</span>
+        <span class="hint">支持 PDF、Word、Excel、PPT、文本，单个文件不超过 {{ max_file_mb }} MB。选好后会先显示预览</span>
       </label>
 
       <div class="options">
@@ -33,29 +33,19 @@
         <label class="grow">页码
           <input id="page-ranges" type="text" placeholder="留空 = 全部，如 1-3,5" autocomplete="off">
         </label>
-        <label>一张纸打几页
-          <select id="number-up">
-            <option value="1">1</option>
-            <option value="2">2</option>
-            <option value="4">4</option>
-            <option value="6">6</option>
-            <option value="9">9</option>
-          </select>
-        </label>
-        <label>奇偶页
-          <select id="page-set">
-            <option value="all">全部</option>
-            <option value="odd">仅奇数页</option>
-            <option value="even">仅偶数页</option>
-          </select>
-        </label>
       </div>
-      <p class="hint options-hint">
-        “一张纸打几页”会把多个页面缩小拼到一张纸上。打印机不能自动双面，需要双面时：先选“仅奇数页”打印，纸张翻面放回后再选“仅偶数页”。
-      </p>
+      <p class="hint options-hint">页码可以用逗号隔开填多段。填了页码后，预览里变暗的页不会打印。</p>
 
       <button id="print-btn" class="btn btn-primary" type="button" disabled>打印</button>
       <ul id="queue-list" class="queue-list" aria-live="polite"></ul>
+    </section>
+
+    <section id="preview-card" class="card" hidden>
+      <div class="card-head">
+        <h2>预览</h2>
+        <span class="hint">点一页可以放大看</span>
+      </div>
+      <div id="preview-list"></div>
     </section>
 
     <section class="card">
@@ -85,6 +75,19 @@
       <button class="btn btn-primary" type="submit">确定</button>
     </form>
   </div>
+
+  <dialog id="viewer" class="viewer" aria-label="预览">
+    <figure>
+      <img id="viewer-img" alt="">
+      <figcaption id="viewer-caption"></figcaption>
+    </figure>
+    <div class="viewer-bar">
+      <button id="viewer-prev" class="btn btn-secondary" type="button">上一页</button>
+      <button id="viewer-close" class="btn btn-secondary" type="button">关闭</button>
+      <button id="viewer-next" class="btn btn-secondary" type="button">下一页</button>
+    </div>
+  </dialog>
+
   <script src="{{ url_for('static', filename='app.js') }}"></script>
 </body>
 </html>

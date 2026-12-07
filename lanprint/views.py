@@ -1,13 +1,18 @@
-from flask import Blueprint, current_app, jsonify, render_template, request
+from flask import Blueprint, current_app, jsonify, render_template, request, send_file
 
 from .auth import access_allowed
 from .printing import (
     ACCEPT_EXTENSIONS,
     JOB_LIST_LIMIT,
+    PREVIEW_TTL,
     PrintError,
     cancel_job,
+    create_preview,
+    discard_preview,
+    print_preview,
     print_stream,
     printer_status,
+    preview_page,
     recent_jobs,
 )
 
@@ -51,12 +56,36 @@ def status():
     return jsonify(printer=printer_status(_config().printer), jobs=recent_jobs())
 
 
-@bp.post("/api/print")
-def print_file():
+@bp.post("/api/previews")
+def preview_create():
     upload = request.files.get("file")
     if upload is None or not upload.filename:
         raise PrintError("没有收到文件")
-    result = print_stream(upload.stream, upload.filename, request.form, _config(), request.remote_addr or "")
+    return jsonify(create_preview(upload.stream, upload.filename, _config())), 201
+
+
+@bp.get("/api/previews/<preview_id>/pages/<int:page>")
+def preview_page_image(preview_id, page):
+    large = request.args.get("size") == "large"
+    return send_file(preview_page(preview_id, page, _config(), large), mimetype="image/png", max_age=PREVIEW_TTL)
+
+
+@bp.delete("/api/previews/<preview_id>")
+def preview_delete(preview_id):
+    discard_preview(preview_id, _config())
+    return jsonify(message="已删除")
+
+
+@bp.post("/api/print")
+def print_file():
+    preview_id = request.form.get("preview_id")
+    if preview_id:
+        result = print_preview(preview_id, request.form, _config(), request.remote_addr or "")
+    else:
+        upload = request.files.get("file")
+        if upload is None or not upload.filename:
+            raise PrintError("没有收到文件")
+        result = print_stream(upload.stream, upload.filename, request.form, _config(), request.remote_addr or "")
     return jsonify(message="已提交打印", **result)
 
 

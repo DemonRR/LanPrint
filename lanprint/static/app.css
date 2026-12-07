@@ -120,7 +120,7 @@ a { color: var(--primary); }
 
 .options {
   display: grid;
-  grid-template-columns: auto 1fr auto auto;
+  grid-template-columns: auto 1fr;
   gap: 12px;
   margin: 16px 0 10px;
 }
@@ -189,6 +189,83 @@ a { color: var(--primary); }
 .queue-list .status.bad { color: var(--bad); }
 .queue-list .status.with-warning { flex: 1 1 55%; min-width: 0; }
 .queue-list .status .warning { color: var(--wait); }
+
+.preview-doc { padding: 14px 0 4px; border-top: 1px solid var(--border); }
+.preview-doc:first-child { padding-top: 0; border-top: 0; }
+.preview-head h3 { margin: 0; font-size: 16px; word-break: break-all; }
+.preview-summary { margin: 2px 0 0; color: var(--muted); font-size: 14px; }
+.preview-note {
+  margin: 10px 0 0;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--hold-bg);
+  color: var(--hold);
+  font-size: 14px;
+}
+.preview-note.warning { background: var(--wait-bg); color: var(--wait); }
+
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+/* 一页、两页的文档最常见，按页数排得大一些，不点开也能看清 */
+.preview-grid.pages-1 { grid-template-columns: minmax(0, 420px); justify-content: center; }
+.preview-grid.pages-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+
+.preview-page {
+  position: relative;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.12);
+  cursor: zoom-in;
+}
+
+.preview-page img { display: block; width: 100%; height: auto; background: #f1f3f6; }
+.preview-page figcaption {
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+.preview-page.skipped img { opacity: 0.35; filter: grayscale(1); }
+.preview-page.skipped::after {
+  content: "不打印";
+  position: absolute;
+  top: 8px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgba(31, 36, 48, 0.85);
+  color: #fff;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.viewer {
+  width: min(94vw, 940px);
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.viewer::backdrop { background: rgba(15, 23, 42, 0.88); }
+.viewer figure { display: flex; flex-direction: column; align-items: center; margin: 0; }
+.viewer img {
+  display: block;
+  max-width: 100%;
+  max-height: calc(100vh - 150px);
+  object-fit: contain;
+  border-radius: 6px;
+  background: #fff;
+}
+.viewer figcaption { margin-top: 10px; color: #e4e7ec; font-size: 14px; text-align: center; }
+.viewer-bar { display: flex; justify-content: center; gap: 10px; margin-top: 12px; }
 
 .card-head {
   display: flex;
@@ -320,4 +397,5 @@ a { color: var(--primary); }
   .jobs td.title { min-width: 100px; }
   .options { grid-template-columns: 1fr 1fr; }
   .options label.grow { grid-column: 1 / -1; }
+  .preview-grid { grid-template-columns: repeat(2, 1fr); }
 }
