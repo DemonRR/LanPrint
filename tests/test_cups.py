@@ -52,6 +52,32 @@ def test_printer_status_drops_the_none_reason(fake_cups):
     assert printer_status(None)["badge"] == "ok"
 
 
+@pytest.mark.parametrize(
+    "message",
+    [
+        "cfFilterChain: ghostscript (PID 1317968) exited with no errors.",
+        "Processing page 1...",
+        "Started filter /usr/lib/cups/filter/pdftopdf (PID 1)",
+        "Sending data to printer.",
+        "Print file was successfully transmitted to printer.",
+        "Ready to print.",
+        "Job 21 completed.",
+    ],
+)
+def test_printer_status_hides_normal_filter_log_messages(fake_cups, message):
+    fake_cups["printer"] = {"printer-state": 4, "printer-state-reasons": ["none"],
+                            "printer-state-message": message}
+
+    assert printer_status(None)["message"] == ""
+
+
+def test_printer_status_keeps_real_errors(fake_cups):
+    fake_cups["printer"] = {"printer-state": 5, "printer-state-reasons": ["cups-filter-failed"],
+                            "printer-state-message": "Filter failed"}
+
+    assert printer_status(None)["message"] == "Filter failed"
+
+
 def test_printer_status_reports_missing_queue(fake_cups):
     with pytest.raises(PrintError) as exc:
         printer_status("nope")

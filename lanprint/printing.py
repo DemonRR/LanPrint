@@ -390,6 +390,27 @@ def _keywords(value) -> list[str]:
     return value.split() if isinstance(value, str) else [str(v) for v in value]
 
 
+# CUPS 打印过程中会把过滤器的日志写进 printer-state-message，正常完成的记录也写。
+# 这些不是给用户看的提示，页面上一律不显示；真正的错误（如 Filter failed）照常显示
+_BENIGN_MESSAGE = re.compile(
+    r"(exited with no errors"
+    r"|Processing page \d+"
+    r"|Started filter"
+    r"|Sending data to printer"
+    r"|Print file was successfully transmitted"
+    r"|Ready to print"
+    r"|Job .* completed)",
+    re.IGNORECASE,
+)
+
+
+def _printer_message(value) -> str:
+    text = (value or "").strip() if isinstance(value, str) else ""
+    if not text or _BENIGN_MESSAGE.search(text):
+        return ""
+    return text
+
+
 def printer_status(printer: str | None) -> dict:
     printers = _run(lambda conn: conn.getPrinters(), "读取打印机状态失败")
     name = printer or _run(lambda conn: conn.getDefault(), "读取打印机状态失败")
@@ -406,7 +427,7 @@ def printer_status(printer: str | None) -> dict:
         "state_label": PRINTER_STATE_LABEL.get(state, "未知"),
         "badge": PRINTER_BADGE.get(state, "bad"),
         "reasons": [r for r in _keywords(attrs.get("printer-state-reasons")) if r != "none"],
-        "message": attrs.get("printer-state-message") or "",
+        "message": _printer_message(attrs.get("printer-state-message")),
         "accepting": bool(attrs.get("printer-is-accepting-jobs", True)),
     }
 
