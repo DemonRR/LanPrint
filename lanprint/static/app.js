@@ -95,6 +95,18 @@
     el.className = `status${kind ? ` ${kind}` : ""}`;
   }
 
+  // 提交成功后，把“排版可能有出入”这类提醒单独放一行，别混在任务号里
+  function setSubmitted(status, headline, warning) {
+    status.className = `status ok${warning ? " with-warning" : ""}`;
+    status.replaceChildren(document.createTextNode(headline));
+    if (warning) {
+      const line = document.createElement("span");
+      line.className = "warning";
+      line.textContent = warning;
+      status.append(document.createElement("br"), line);
+    }
+  }
+
   function addFiles(fileList) {
     const files = Array.from(fileList);
     if (!files.length || busy) return;
@@ -155,7 +167,7 @@
       try {
         const result = await upload(item.file, item.status);
         const trimmed = result.blank_pages_removed ? `（已去掉末尾 ${result.blank_pages_removed} 页空白页）` : "";
-        setStatus(item.status, `已提交 · 任务 #${result.job_id}${trimmed}`, "ok");
+        setSubmitted(item.status, `已提交 · 任务 #${result.job_id}${trimmed}`, result.layout_warning);
       } catch (err) {
         setStatus(item.status, err.message, "bad");
         // 密码不对：输完密码后从这个文件起重新提交

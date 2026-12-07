@@ -3,3 +3,6 @@ __pycache__/
 *.pyc
 .pytest_cache/
 spool/
+
+# 从 Windows 复制的字体有版权，不入库；放进 fonts/ 后安装脚本会自动安装
+fonts/

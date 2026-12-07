@@ -1,4 +1,5 @@
 import io
+import zipfile
 
 import pytest
 from conftest import make_config
@@ -13,6 +14,7 @@ from lanprint.printing import (
     decode_text,
     is_blank_page,
     print_stream,
+    recorded_page_count,
     trim_trailing_blank_pages,
 )
 
@@ -283,7 +285,7 @@ def test_print_stream_normalizes_text(tmp_path, monkeypatch):
 
     result = print_stream(data, "便签.txt", {}, make_config(tmp_path), "10.0.0.1")
 
-    assert result == {"job_id": 42, "title": "便签.txt", "blank_pages_removed": 0}
+    assert result == {"job_id": 42, "title": "便签.txt", "blank_pages_removed": 0, "layout_warning": ""}
     # 结尾的换行和换页符被去掉，免得多打出一张空白页
     assert seen == {"text": "中文 GBK", "title": "便签.txt", "options": {"copies": "1"}}
     # 临时文件必须清理掉
@@ -312,7 +314,97 @@ def test_print_stream_trims_converted_office_document(tmp_path, monkeypatch):
 
     assert converted == ["document.xlsx"]
     assert trimmed == ["document.pdf"]
-    assert result == {"job_id": 7, "title": "表格.XLSX", "blank_pages_removed": 1}
+    assert result == {"job_id": 7, "title": "表格.XLSX", "blank_pages_removed": 1, "layout_warning": ""}
+
+
+def word_docx(path, pages=None):
+    """最小的 docx：只有 docProps/app.xml 里的页数是有意义的。"""
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/document.xml", "<document/>")
+        if pages is not None:
+            archive.writestr("docProps/app.xml", f"<Properties><Pages>{pages}</Pages></Properties>")
+    return path
+
+
+def pdf_with_pages(path, count):
+    pypdf = pytest.importorskip("pypdf")
+    writer = pypdf.PdfWriter()
+    for _ in range(count):
+        writer.add_blank_page(width=595, height=842)
+    with path.open("wb") as out:
+        writer.write(out)
+    return path
+
+
+def test_recorded_page_count(tmp_path):
+    assert recorded_page_count(word_docx(tmp_path / "a.docx", pages=3)) == 3
+    # 没有页数信息、页数为 0、文件损坏时都读不出页数
+    assert recorded_page_count(word_docx(tmp_path / "b.docx")) is None
+    assert recorded_page_count(word_docx(tmp_path / "c.docx", pages=0)) is None
+    broken = tmp_path / "broken.docx"
+    broken.write_bytes(b"PK\x03\x04not a zip")
+    assert recorded_page_count(broken) is None
+    assert recorded_page_count(tmp_path / "missing.docx") is None
+
+
+def run_word_print(tmp_path, monkeypatch, recorded_pages, converted_pages, blank_removed=0):
+    pypdf = pytest.importorskip("pypdf")
+
+    def fake_convert(src, profile_dir, outdir, timeout):
+        return pdf_with_pages(outdir / "document.pdf", converted_pages + blank_removed)
+
+    def fake_trim(path, workdir):
+        # 真的把末尾 blank_removed 页去掉，和线上的处理顺序一致
+        writer = pypdf.PdfWriter()
+        for page in pypdf.PdfReader(str(path)).pages[:converted_pages]:
+            writer.add_page(page)
+        kept = workdir / "trimmed.pdf"
+        with kept.open("wb") as out:
+            writer.write(out)
+        return kept, blank_removed
+
+    monkeypatch.setattr(printing, "office_to_pdf", fake_convert)
+    monkeypatch.setattr(printing, "trim_trailing_blank_pages", fake_trim)
+    monkeypatch.setattr(printing, "submit", lambda path, title, options, printer: 7)
+    docx = tmp_path / "登记表.docx"
+    word_docx(docx, pages=recorded_pages)
+    return print_stream(io.BytesIO(docx.read_bytes()), "登记表.docx", {}, make_config(tmp_path), "")
+
+
+def test_print_stream_warns_when_layout_drifts(tmp_path, monkeypatch):
+    # 服务器上转出来 2 页，而文档保存时是 1 页：排版走样了，要告诉用户
+    result = run_word_print(tmp_path, monkeypatch, recorded_pages=1, converted_pages=2)
+    assert "2 页" in result["layout_warning"] and "1 页" in result["layout_warning"]
+
+
+def test_print_stream_is_quiet_when_pages_match(tmp_path, monkeypatch):
+    result = run_word_print(tmp_path, monkeypatch, recorded_pages=2, converted_pages=2)
+    assert result["layout_warning"] == ""
+
+
+def test_print_stream_is_quiet_without_recorded_pages(tmp_path, monkeypatch):
+    result = run_word_print(tmp_path, monkeypatch, recorded_pages=None, converted_pages=2)
+    assert result["layout_warning"] == ""
+
+
+def test_print_stream_is_quiet_when_only_a_trailing_blank_page_was_added(tmp_path, monkeypatch):
+    # 保存时 3 页，服务器上多转出一张末尾空白页：这一页本来就会被去掉，不算排版走样
+    result = run_word_print(tmp_path, monkeypatch, recorded_pages=3, converted_pages=3, blank_removed=1)
+    assert result["layout_warning"] == ""
+    assert result["blank_pages_removed"] == 1
+
+
+def test_print_stream_is_quiet_when_word_already_showed_the_blank_page(tmp_path, monkeypatch):
+    # 保存时 4 页（Word 里末尾本来就有一张空白页），去掉之后剩 3 页：同样不用提醒
+    result = run_word_print(tmp_path, monkeypatch, recorded_pages=4, converted_pages=3, blank_removed=1)
+    assert result["layout_warning"] == ""
+
+
+def test_print_stream_warns_with_page_count_after_trimming(tmp_path, monkeypatch):
+    # 保存时 2 页，去掉末尾空白页之后还有 3 页正文：按去掉之后的页数提醒
+    result = run_word_print(tmp_path, monkeypatch, recorded_pages=2, converted_pages=3, blank_removed=1)
+    assert "3 页" in result["layout_warning"] and "2 页" in result["layout_warning"]
 
 
 def test_print_stream_trims_uploaded_pdf(tmp_path, monkeypatch):

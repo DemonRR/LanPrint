@@ -12,6 +12,7 @@
 - **文档直传**：PDF、Word、Excel、PPT、纯文本、PostScript；Office 文档自动经 LibreOffice 转成 PDF
 - **打印选项**：份数、页码范围、一张纸打几页（2/4/6/9 合一）、仅奇数页 / 仅偶数页（手动双面）
 - **自动去掉末尾空白页**：Word 文档结尾常多出一张空白页，提交前自动检测并去掉
+- **Word 排版核对**：转换后的页数和文档保存时记下的页数对不上时提醒用户，常见原因是服务器缺字体，见[字体](#字体)
 - **访问密码**：进入打印页需要密码，提示语可自定义（例如“密码同办公网密码”）
 - **实时任务状态**：排队中 / 打印中 / 已完成，排队中的任务可以取消
 - **管理后台**：修改访问密码、修改后台密码、删除或清空打印记录
@@ -24,8 +25,8 @@
    │  http://<服务器IP>:18080   上传文档
    ▼
 LanPrint（Flask + waitress，systemd 服务，低权限用户 lanprint）
-   │  识别文件：PDF / 文本直接交给 CUPS；Office 先用 LibreOffice 转成 PDF
-   │  提交前去掉文档末尾的空白页
+   │  识别文件：PDF / 文本直接交给 CUPS；Office 先用 LibreOffice 转成 PDF（需要字体，见「字体」）
+   │  提交前去掉文档末尾的空白页；Word 转换后的页数和保存时对不上则提醒
    ▼
 CUPS 队列 ── 过滤器链 ── HP ULD 驱动（rastertospl）── USB ── HP Laser 105a
 ```
@@ -39,6 +40,7 @@ CUPS 队列 ── 过滤器链 ── HP ULD 驱动（rastertospl）── USB 
 | `python3-cups` | pycups，操作 CUPS 队列 |
 | `poppler-utils` | 检查空白页时渲染 PDF（`pdftoppm`） |
 | LibreOffice | 可选，打印 Office 文档需要 |
+| 中文字体 | 可选，打印 Word 文档强烈建议安装，见[字体](#字体) |
 | HP ULD 驱动 | 打印 HP Laser 10x 系列需要，见[打印机驱动](#打印机驱动) |
 
 ## 快速开始
@@ -111,6 +113,45 @@ journalctl -u lanprint | grep 后台初始密码
 
 卸载驱动：先 `lpadmin -x HP_Laser_105a` 删掉队列，再执行 `cd /usr/local/src/hpuld/uld && sudo sh uninstall-printer.sh`。
 
+## 字体
+
+服务器上没有 Word，Office 文档是 LibreOffice 重新排版之后再交给打印机的，**排版结果取决于服务器上有没有文档用到的字体**。文档指定了而服务器上没有的字体会被换成别的字体，行高、字宽一变，版面就会走样：一页的表格变成两页、固定行高的单元格内容显示不全、`□` `☑` 这类符号消失。
+
+把文档里常用的字体从一台中文 Windows 电脑复制到服务器上即可：
+
+| 字体 | 文件 | 在 Windows 上的位置 |
+|---|---|---|
+| 仿宋、楷体、黑体、宋体、微软雅黑 | `simfang.ttf` `simkai.ttf` `simhei.ttf` `simsun.ttc` `msyh.ttc` | `C:\Windows\Fonts` |
+| Wingdings（Word 里“插入 → 符号”打的勾选框 `□` `☑`） | `wingding.ttf` | `C:\Windows\Fonts` |
+| 华文中宋 | `STZHONGS.TTF` | 随 Microsoft Office 安装，在 `C:\Program Files\Microsoft Office\root\vfs\Fonts\private` |
+
+字体文件放到服务器上的任意目录，然后执行：
+
+```bash
+sudo bash deploy/install-fonts.sh /path/to/fonts
+```
+
+也可以把字体文件放进项目的 `fonts/` 目录再执行 `sudo bash deploy/install.sh`，会一并安装。字体装在 `/usr/local/share/fonts/lanprint/`，同时装上一份字体别名配置（`deploy/fonts-aliases.conf`），把 Linux 上通常没有的公文字体对应到最接近的字体：
+
+| 文档里的字体 | 对应到 |
+|---|---|
+| 仿宋_GB2312、方正仿宋简体 | 仿宋 |
+| 楷体_GB2312、方正楷体简体 | 楷体 |
+| 方正小标宋简体 | 华文中宋，没有时用宋体 |
+| 方正黑体简体 | 黑体 |
+
+装好后可以用 `fc-match "仿宋_GB2312"` 查看某个字体实际对应到哪个文件。
+
+文档用到上表以外的字体时：字体名和字体文件自带的名字一致（如华文仿宋、华文楷体），把文件一起复制过去就能用；文档里写的是老名字或方正字体的名字，则需要在 `deploy/fonts-aliases.conf` 里加一条对应关系，写法和现有条目相同：
+
+```xml
+<alias binding="same"><family>文档里的字体名</family><prefer><family>服务器上的字体名</family></prefer></alias>
+```
+
+装了字体也不保证和 Word 完全一致。上传 `.docx` 时 LanPrint 会把转换后的页数和文档保存时记下的页数比较，对不上就在提交状态里提醒“排版可能有出入，建议转成 PDF 后再上传”。要求完全保真时，在电脑上另存为 PDF 再上传，PDF 不会重新排版。
+
+字体文件有版权，不随项目分发；`fonts/` 目录已加入 `.gitignore`。
+
 ## 配置
 
 配置文件是 `/etc/lanprint.env`（权限 600，里面有密码），首次安装时从 `deploy/lanprint.env` 生成。改完执行：
@@ -150,6 +191,9 @@ sudo LANPRINT_ALLOW_FROM=192.168.0.0/16 bash deploy/install.sh
 **打印出来最后多一张空白页？**
 Word 文档结尾常多一个空段落，转成 PDF 后正好是一张空白页。LanPrint 提交前会自动去掉文档末尾的空白页（只剩居中页脚页码的也算），状态里会写“已去掉末尾 N 页空白页”。中间的空白页不会动；末页只要有正文，哪怕只有一行，也会保留。
 
+**Word 文档打出来和电脑上不一样：多出一页、表格显示不全、勾选框没了？**
+服务器上缺文档用到的字体，转换时被替换成了别的字体。按[字体](#字体)一节把字体装上。拿不准时在电脑上另存为 PDF 再上传。
+
 **能自动双面打印吗？**
 不能，这类入门单功能机型没有双面器。需要双面时：先选“仅奇数页”打印，把纸翻面放回，再选“仅偶数页”。
 
@@ -185,9 +229,11 @@ LanPrint/
 │   ├── templates/       # 页面模板
 │   └── static/          # 样式与脚本
 ├── deploy/
-│   ├── install.sh       # 安装 / 升级脚本
-│   ├── lanprint.service # systemd 单元
-│   └── lanprint.env     # 配置模板
+│   ├── install.sh         # 安装 / 升级脚本
+│   ├── install-fonts.sh   # 安装字体，见「字体」
+│   ├── fonts-aliases.conf # 公文字体对应到哪些字体
+│   ├── lanprint.service   # systemd 单元
+│   └── lanprint.env       # 配置模板
 ├── tests/               # pytest 测试（不需要真实打印机）
 ├── wsgi.py              # WSGI 入口
 ├── requirements.txt
@@ -212,6 +258,13 @@ sudo rm /etc/systemd/system/lanprint.service /etc/lanprint.env
 sudo rm -rf /opt/lanprint /var/lib/lanprint
 sudo userdel lanprint
 sudo ufw delete allow from 192.168.1.0/24 to any port 18080 proto tcp
+```
+
+连同字体一起删除：
+
+```bash
+sudo rm -rf /usr/local/share/fonts/lanprint /etc/fonts/conf.d/99-lanprint-fonts.conf
+sudo fc-cache -f
 ```
 
 打印机驱动的卸载方法见[打印机驱动](#打印机驱动)。

@@ -6,6 +6,7 @@ import subprocess
 import threading
 import unicodedata
 import uuid
+import zipfile
 from pathlib import Path
 
 try:
@@ -46,6 +47,8 @@ OFFICE_EXTENSIONS = {
 # 其中这些一定是 ZIP 容器。LibreOffice 对不认识的内容也会当文本导入并照常输出，
 # 所以光看扩展名会把改了后缀的任意文件打成一张乱码页
 _ZIP_OFFICE_EXTENSIONS = {"docx", "dotx", "xlsx", "xltx", "pptx", "potx", "odt", "ods", "odp"}
+# Word 文档的 docProps/app.xml 里记着保存时的页数，可以拿来核对服务器上的排版有没有走样
+_WORD_EXTENSIONS = {"docx", "dotx"}
 
 PRINTER_STATE_LABEL = {3: "空闲", 4: "打印中", 5: "已停止"}
 PRINTER_BADGE = {3: "ok", 4: "run"}
@@ -183,6 +186,39 @@ def office_to_pdf(src: Path, profile_dir: Path, outdir: Path, timeout: int) -> P
     if proc.returncode != 0 or not pdf.is_file():
         raise PrintError("文档转换失败，文件可能已损坏或设有打开密码，请先转成 PDF 再上传", 422)
     return pdf
+
+
+def recorded_page_count(docx: Path) -> int | None:
+    """读取 Word/WPS 保存文档时记下的页数（docProps/app.xml 里的 Pages），读不到返回 None。"""
+    try:
+        with zipfile.ZipFile(docx) as archive:
+            app_xml = archive.read("docProps/app.xml").decode("utf-8", errors="replace")
+        pages = int(re.search(r"<Pages>(\d+)</Pages>", app_xml).group(1))
+    except (OSError, ValueError, AttributeError, KeyError, zipfile.BadZipFile):
+        return None
+    return pages or None
+
+
+def page_count(pdf: Path) -> int | None:
+    try:
+        from pypdf import PdfReader
+
+        return len(PdfReader(str(pdf)).pages)
+    except Exception:
+        return None
+
+
+def layout_warning(converted: Path, source: Path, blank_removed: int = 0) -> str:
+    """服务器上是用 LibreOffice 排版的，和 Word 不一定一致；页数对不上时提醒用户。
+
+    最常见的原因是服务器缺文档用到的字体，被别的字体顶替后行高变了。
+    converted 是去掉末尾空白页之后的文件；blank_removed 是去掉的页数。去掉之前的页数
+    （Word 里能看到那张空白页）和去掉之后的页数（Word 里没有）只要有一个和保存时对得上，就不算走样。
+    """
+    expected, actual = recorded_page_count(source), page_count(converted)
+    if not expected or not actual or expected in (actual, actual + blank_removed):
+        return ""
+    return f"注意：转换后为 {actual} 页，文档保存时为 {expected} 页，排版可能有出入，建议转成 PDF 后再上传"
 
 
 # ------------------------------------------------------------------ 末尾空白页
@@ -437,12 +473,14 @@ def print_stream(stream, filename: str, form, cfg: Config, client: str) -> dict:
         with raw.open("rb") as src:
             kind, ext = classify(filename, src.read(1024))
 
-        blank_removed = 0
+        blank_removed, warning = 0, ""
         if kind == "office":
             office_src = workdir / f"document.{ext}"
             raw.rename(office_src)
             path = office_to_pdf(office_src, cfg.spool_dir / "lo-profile", workdir, cfg.office_timeout)
             path, blank_removed = trim_trailing_blank_pages(path, workdir)
+            if ext in _WORD_EXTENSIONS:
+                warning = layout_warning(path, office_src, blank_removed)
         elif kind == "text":
             path = normalize_text(raw.read_bytes(), workdir / "document.txt")
         elif ext == "pdf":
@@ -456,6 +494,8 @@ def print_stream(stream, filename: str, form, cfg: Config, client: str) -> dict:
         )
         job_id = submit(path, title, options, cfg.printer)
         remember(job_id, client)
-        return {"job_id": job_id, "title": title, "blank_pages_removed": blank_removed}
+        return {
+            "job_id": job_id, "title": title, "blank_pages_removed": blank_removed, "layout_warning": warning,
+        }
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

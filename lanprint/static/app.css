@@ -187,6 +187,8 @@ a { color: var(--primary); }
 .queue-list .status { flex: none; color: var(--muted); text-align: right; }
 .queue-list .status.ok { color: var(--ok); }
 .queue-list .status.bad { color: var(--bad); }
+.queue-list .status.with-warning { flex: 1 1 55%; min-width: 0; }
+.queue-list .status .warning { color: var(--wait); }
 
 .card-head {
   display: flex;
