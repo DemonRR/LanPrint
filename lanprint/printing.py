@@ -39,10 +39,10 @@ PREVIEW_WIDTH = 1000  # 预览缩略图的宽度（像素）
 _PREVIEW_SWEEP_INTERVAL = 300  # 清理过期预览的最小间隔（秒）
 _PREVIEW_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
-# 页面上“选择文件”允许的类型。只收能直接打印的文档，不收图片和纯文本
+# 页面上“选择文件”允许的类型。只收能直接打印、能预览的文档，不收图片、纯文本和 PostScript
 ACCEPT_EXTENSIONS = (
     "pdf", "doc", "docx", "rtf", "odt", "xls", "xlsx", "csv", "ods",
-    "ppt", "pptx", "odp", "ps", "eps",
+    "ppt", "pptx", "odp",
 )
 # 纯文本打出来是整页等宽字体，又没有预览，所以一律不收，提示用户先转成 PDF
 _TEXT_EXTENSIONS = {"txt", "text", "log", "md", "asc"}
@@ -98,13 +98,14 @@ def classify(filename: str, head: bytes) -> tuple[str, str]:
 
     处理方式为 native（CUPS 按内容直接识别）或 office（先用 LibreOffice 转成 PDF）。
     内容优先于扩展名：改了后缀的 PDF 照样按 PDF 打印，图片和伪装成文档的其它二进制
-    文件则被拒绝。纯文本没有预览、打印效果也差，一律拒绝。
+    文件则被拒绝。纯文本和 PostScript 没有预览、打印效果也差，一并拒绝。
     """
     ext = Path(filename.replace("\\", "/")).suffix.lower().lstrip(".")
     if b"%PDF-" in head[:1024]:
         return "native", "pdf"
+    # PostScript（.ps / .eps）一般来自 LaTeX 或设计软件，算不出页数也没法预览
     if head.startswith((b"%!PS", b"\xc5\xd0\xd3\xc6")):
-        return "native", "ps"
+        raise PrintError("不支持 PostScript 文件，请先转成 PDF 再上传")
     if head.startswith(_IMAGE_MAGICS):
         raise PrintError("只能打印文档，不支持图片。请先把图片转成 PDF 再上传")
     if head.startswith((_ZIP_MAGIC, _OLE_MAGIC)) and ext not in OFFICE_EXTENSIONS:
@@ -727,7 +728,7 @@ def _prepare_job(staged: Staged, spec: PrintSpec) -> tuple[Path, dict[str, str]]
     """按参数准备好要提交的文件和 CUPS 选项。
 
     PDF 由 LanPrint 自己选页、排版，交给 CUPS 的已经是“一张纸一页”的文件，
-    所以只发份数。PostScript 和读不出页数的 PDF 排不了版，仍把选项交给 CUPS。
+    所以只发份数。读不出页数的 PDF 排不了版，仍把选项交给 CUPS。
     """
     if not staged.is_pdf or not staged.pages:
         return staged.path, spec.cups_options()

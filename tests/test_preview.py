@@ -252,6 +252,8 @@ def test_failed_upload_leaves_nothing_behind(tmp_path):
         ("setup.exe", b"MZ" + bytes([0x90, 0x00]), "不支持的文件类型"),
         ("说明.md", "你好\n".encode("gbk"), "不支持文本文件"),
         ("便签.txt", "你好\n".encode("utf-8"), "不支持文本文件"),
+        ("图.ps", b"%!PS-Adobe-3.0", "不支持 PostScript"),
+        ("图.eps", bytes([0xC5, 0xD0, 0xD3, 0xC6]) + b"0" * 16, "不支持 PostScript"),
     ],
 )
 def test_upload_rejects_files_that_cannot_be_printed(tmp_path, client, filename, data, message):
@@ -269,8 +271,8 @@ def test_page_only_offers_printable_file_types(tmp_path):
     page = app.test_client().get("/").get_data(as_text=True)
 
     accept = re.search(r'data-accept="([^"]*)"', page).group(1)
-    assert ".pdf" in accept and ".docx" in accept and ".ps" in accept
-    for extension in (".txt", ".md", ".log", ".asc", ".text"):
+    assert ".pdf" in accept and ".docx" in accept
+    for extension in (".txt", ".md", ".log", ".asc", ".text", ".ps", ".eps"):
         assert extension not in accept
 
 

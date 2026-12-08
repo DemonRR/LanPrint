@@ -10,7 +10,7 @@
       .map((item) => item.trim().replace(/^\./, "").toLowerCase())
       .filter(Boolean));
   const MAX_FILE_MB = Number(document.body.dataset.maxFileMb || 0);
-  const TYPE_HINT = "只支持 PDF、Word、Excel、PPT 和 PostScript 文件";
+  const TYPE_HINT = "只支持 PDF、Word、Excel 和 PPT 文件";
   // IPP 的 job-state：3 排队、4 暂停、5 打印中、6 停止，这几种状态下任务还可以取消
   const ACTIVE_STATES = new Set([3, 4, 5, 6]);
   const PRINTER_REASON_HINTS = {
@@ -556,7 +556,7 @@
       return showStatus("loading", item.progress || "正在上传…");
     }
     if (!item.preview.pages) {
-      return showStatus("info", "这个文件没有预览", "PostScript 文件在出纸时才排版，确认无误后可以直接打印");
+      return showStatus("info", "这个文件没有预览", "这个 PDF 的页数读不出来，确认无误后可以直接打印");
     }
     if (!item.view) {
       if (item.layoutError) return showStatus("bad", item.layoutError.message, "请检查页码范围和奇偶页面的设置");

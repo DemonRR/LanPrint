@@ -54,6 +54,20 @@ def test_text_files_are_rejected(filename):
 @pytest.mark.parametrize(
     "filename,head",
     [
+        ("图.ps", b"%!PS-Adobe-3.0"),
+        ("图.eps", bytes([0xC5, 0xD0, 0xD3, 0xC6]) + b"0" * 16),
+    ],
+)
+def test_postscript_files_are_rejected(filename, head):
+    # PostScript 算不出页数、没有预览，也要求先转成 PDF
+    with pytest.raises(PrintError) as exc:
+        classify(filename, head)
+    assert "不支持 PostScript" in str(exc.value)
+
+
+@pytest.mark.parametrize(
+    "filename,head",
+    [
         ("setup.exe", b"MZ\x90\x00\x03"),
         ("archive.zip", ZIP_HEAD),
         ("book.epub", ZIP_HEAD),
