@@ -337,7 +337,20 @@
   function startPreview(item) {
     const form = new FormData();
     form.append("file", item.file, item.file.name);
+    const waiting = "正在转换，页数多的文档可能要十几秒…";
+    let startedAt = 0;
+    let ticker = null;
     const report = (text) => {
+      clearInterval(ticker);
+      if (text === waiting) {
+        // 转换期间每秒更新一次，几十页的文档不会看起来像卡住了
+        startedAt = Date.now();
+        ticker = setInterval(() => {
+          if (!item.pending) return clearInterval(ticker);
+          item.progress = `正在转换，已用 ${Math.round((Date.now() - startedAt) / 1000)} 秒…`;
+          refreshItem(item);
+        }, 1000);
+      }
       item.progress = text;
       refreshItem(item);
     };
@@ -345,7 +358,7 @@
     item.printError = null;
     item.preview = null;
     report("正在上传…");
-    item.pending = postForm("/api/previews", form, report, "正在转换，页数多的文档可能要十几秒…")
+    item.pending = postForm("/api/previews", form, report, waiting)
       .then((preview) => {
         item.preview = preview;
         if (preview.pages) requestLayout(item);
@@ -354,6 +367,7 @@
         item.error = err;
       })
       .finally(() => {
+        clearInterval(ticker);
         item.pending = null;
         item.progress = "";
         refreshItem(item);
@@ -553,7 +567,8 @@
       if (item.error) {
         return showStatus("bad", item.error.auth ? "需要访问密码" : "这个文件没法打印", item.error.message);
       }
-      return showStatus("loading", item.progress || "正在上传…");
+      // 标题固定，进度写在下面一行：转圈不会被每秒重建，看起来不抖
+      return showStatus("loading", "正在准备文件…", item.progress || "正在上传…");
     }
     if (!item.preview.pages) {
       return showStatus("info", "这个文件没有预览", "这个 PDF 的页数读不出来，确认无误后可以直接打印");
