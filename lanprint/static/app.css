@@ -156,6 +156,8 @@ a { color: var(--primary); }
   background: #fff;
 }
 
+.options select:disabled { opacity: 0.45; cursor: not-allowed; }
+
 .options-hint { margin: 0 0 14px; }
 
 .btn {

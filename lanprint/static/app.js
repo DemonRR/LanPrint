@@ -224,6 +224,17 @@
     return paragraph;
   }
 
+  // 每张 1、2 页时页面顺序没有作用（2 页总是左右并排）；拼版时纸张方向由拼版决定
+  function updateOptionStates() {
+    const nUp = Number(els.nup.value);
+    els.layout.disabled = nUp < 4;
+    els.orientation.disabled = nUp > 1;
+    if (nUp < 4) els.layout.value = "lrtb";
+    if (nUp > 1) els.orientation.value = "portrait"; // 禁用时显示的值要和实际行为一致
+    els.layout.title = nUp < 4 ? "每张 4 页以上，页面顺序才有区别" : "";
+    els.orientation.title = nUp > 1 ? "拼版时纸张方向由拼版决定" : "";
+  }
+
   function makeGrid(count) {
     const grid = document.createElement("div");
     grid.className = `preview-grid pages-${Math.min(count, 2)}`;
@@ -252,6 +263,7 @@
     for (const url of item.urls) URL.revokeObjectURL(url);
     item.urls.clear();
     item.figures = [];
+    if (viewerItem === item && els.viewer.open) els.viewer.close();
   }
 
   // 没生成“实际出纸”的预览时，显示原文档的每一页，并标出不会打印的页
@@ -265,6 +277,7 @@
     grid.append(...item.figures);
     item.host.replaceChildren(grid);
     item.view = { mode: "pages" };
+    item.hint.hidden = true;
     refreshSelection();
   }
 
@@ -288,6 +301,15 @@
     item.summary.textContent = layout.printed_pages === layout.total_pages && sheets === layout.total_pages
       ? `共 ${layout.total_pages} 页`
       : `共 ${layout.total_pages} 页，将打印 ${layout.printed_pages} 页${sheets > 1 ? `，拼成 ${sheets} 张` : ""}`;
+    const nUp = Number(els.nup.value);
+    if (layout.rotated) {
+      item.hint.textContent = "这张纸上的内容是旋转的，出纸后要转纸阅读。";
+    } else if (nUp > 1) {
+      item.hint.textContent = "每张纸拼了多页，纸还是 A4。";
+    } else {
+      item.hint.textContent = "";
+    }
+    item.hint.hidden = !item.hint.textContent;
   }
 
   function renderPreview(item) {
@@ -310,6 +332,9 @@
 
     item.host = document.createElement("div");
     section.append(item.host);
+    item.hint = note("");
+    item.hint.hidden = true;
+    section.append(item.hint);
     if (preview.pages) {
       fillPages(item);
     } else {
@@ -458,11 +483,14 @@
         orientation: els.orientation.value,
         scaling: els.scaling.value,
       });
+      // 连续改设置时，只认最后一次请求的结果，避免旧的覆盖新的
+      const seq = (item.layoutSeq = (item.layoutSeq || 0) + 1);
       try {
         const layout = await api(`/api/previews/${item.preview.id}/layout?${params}`);
+        if (seq !== item.layoutSeq || !item.section) continue;
         fillSheets(item, layout);
       } catch (err) {
-        if (err.auth) continue;
+        if (err.auth || seq !== item.layoutSeq || !item.section) continue;
         // 生成不了“实际出纸”的预览时，退回显示原页面并标出不打印的页
         fillPages(item);
         item.summary.textContent = err.message;
@@ -731,6 +759,7 @@
   // -------------------------------------------------------------------- 事件绑定
 
   els.printBtn.addEventListener("click", printAll);
+  updateOptionStates();
   els.fileInput.addEventListener("change", () => {
     addFiles(els.fileInput.files);
     els.fileInput.value = "";
@@ -755,6 +784,7 @@
     for (const el of [els.ranges, els.pageSet, els.reverse, els.nup, els.layout, els.border, els.orientation, els.scaling]) {
       el.addEventListener(event, () => scheduleLayout());
     }
+    els.nup.addEventListener(event, updateOptionStates);
   }
 
   els.viewerPrev.addEventListener("click", () => stepViewer(-1));

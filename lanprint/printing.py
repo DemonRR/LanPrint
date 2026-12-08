@@ -343,7 +343,9 @@ class PrintSpec:
             options["number-up-layout"] = self.layout
         if self.border != "none":
             options["page-border"] = self.border
-        if self.orientation == "landscape":
+        # 拼版时 CUPS 自己会旋转版面，再叠加 orientation-requested 会多转 90°（甚至上下颠倒），
+        # 所以横向只在每张一页时交给 CUPS；拼版的方向由页面顺序决定
+        if self.orientation == "landscape" and self.number_up == 1:
             options["orientation-requested"] = "4"
         if self.scaling == "none":
             options["print-scaling"] = "none"
@@ -892,6 +894,13 @@ def preview_layout(preview_id: str, params, cfg: Config) -> dict:
 
     sizes = pdf_page_sizes(sheets_pdf)
     groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
+    # 拼版或横向时内容可能被旋转，页面上要提示“出纸后转纸阅读”
+    try:
+        from pypdf import PdfReader
+
+        rotated = any(page.rotation % 180 for page in PdfReader(str(sheets_pdf)).pages)
+    except Exception:
+        rotated = False
     return {
         "token": token,
         "sheets": len(groups),
@@ -899,6 +908,7 @@ def preview_layout(preview_id: str, params, cfg: Config) -> dict:
         "groups": groups,
         "printed_pages": len(pages),
         "total_pages": meta["pages"],
+        "rotated": rotated,
     }
 
 

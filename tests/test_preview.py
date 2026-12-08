@@ -88,13 +88,20 @@ def test_options_for_cups():
     assert spec.cups_options() == {
         "copies": "2", "page-ranges": "2-4,7", "page-set": "even",
         "number-up": "4", "number-up-layout": "tblr", "page-border": "single",
-        "orientation-requested": "4", "print-scaling": "none",
+        "print-scaling": "none",
     }
     # 页已经由 LanPrint 选好，CUPS 只管份数和版式
     assert spec.cups_options(pages_selected=True) == {
         "copies": "2", "number-up": "4", "number-up-layout": "tblr",
-        "page-border": "single", "orientation-requested": "4", "print-scaling": "none",
+        "page-border": "single", "print-scaling": "none",
     }
+
+
+def test_landscape_is_only_sent_when_not_using_n_up():
+    # 拼版时 CUPS 自己会转版面，再叠加横向会多转 90°（甚至上下颠倒）
+    assert parse_print_spec("1", "", orientation="landscape").cups_options()["orientation-requested"] == "4"
+    assert "orientation-requested" not in parse_print_spec("1", "", number_up="2", orientation="landscape").cups_options()
+    assert "orientation-requested" not in parse_print_spec("1", "", number_up="4", orientation="landscape").cups_options()
 
 
 @pytest.mark.parametrize(
@@ -469,6 +476,7 @@ def test_preview_layout_builds_sheets_and_reuses_them(tmp_path, no_trimming, fak
     assert layout["sheets"] == 3 and layout["groups"] == [[1, 2], [3, 4], [5, 6]]
     assert layout["printed_pages"] == 6 and layout["total_pages"] == 6
     assert len(layout["page_sizes"]) == 3
+    assert layout["rotated"] is False
     assert len(fake_sheets) == 1
     # 同样的设置再来一次，直接用生成好的，不再跑过滤器
     assert printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)["token"] == layout["token"]
