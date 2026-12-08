@@ -2,6 +2,7 @@
 import hashlib
 import json
 import logging
+import math
 import re
 import secrets
 import shutil
@@ -636,26 +637,166 @@ def _extract_pages(pdf: Path, pages: list[int], workdir: Path, name: str = "sele
     return selected
 
 
+# ------------------------------------------------------------ 按设置排版
+
+# 交给 CUPS 的 pdftopdf 拼版时，横向和拼版的效果都由 CUPS 决定：横向只是把内容转 90° 印在
+# 竖纸上，每张 2 页固定左右并排，出纸后常常得转纸才能读。这里改成自己排版：纸张方向真的决定
+# 纸张横竖，每张多页按行列排，预览和打印用的是同一份排好的 PDF。
+A4_POINTS = (595.0, 842.0)
+PRINT_MARGIN = 12.5  # PPD 的 ImageableArea：左右各 12.5 磅，超出会被打印机裁掉
+_SHEET_GRID = {1: (1, 1), 2: (2, 1), 4: (2, 2), 6: (3, 2), 9: (3, 3)}  # (行, 列)
+
+
+def _multiply(first, second):
+    """两个 PDF 变换矩阵相乘（先应用 second，再应用 first）。"""
+    a1, b1, c1, d1, e1, f1 = first
+    a2, b2, c2, d2, e2, f2 = second
+    return (a1 * a2 + c1 * b2, b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2, b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1, b1 * e2 + d1 * f2 + f1)
+
+
+def _shift(x, y):
+    return (1.0, 0.0, 0.0, 1.0, x, y)
+
+
+def _rotate(degrees):
+    radians = math.radians(degrees)
+    cosine, sine = math.cos(radians), math.sin(radians)
+    return (cosine, sine, -sine, cosine, 0.0, 0.0)
+
+
+def _scale(factor):
+    return (factor, 0.0, 0.0, factor, 0.0, 0.0)
+
+
+def _sheet_slots(number_up, layout):
+    """每一页放在哪一格。lrtb 按行从左到右（Z 字形），tblr 按列从上到下（N 字形）。"""
+    rows, columns = _SHEET_GRID[number_up]
+    slots = []
+    if layout in ("lrtb", "rlbt"):
+        for row in range(rows):
+            across = range(columns) if layout == "lrtb" else range(columns - 1, -1, -1)
+            slots += [(row, column) for column in across]
+    else:
+        for column in range(columns):
+            down = range(rows) if layout == "tblr" else range(rows - 1, -1, -1)
+            slots += [(row, column) for row in down]
+    return slots
+
+
+def _draw_border(sheet, x, y, width, height, border):
+    """在格子的边界画一圈线（双线是两圈）。"""
+    from pypdf import PageObject
+    from pypdf.generic import DecodedStreamObject, NameObject
+
+    commands = ["q", "0.6 w", "0 0 0 RG", f"{x:.2f} {y:.2f} {width:.2f} {height:.2f} re S"]
+    if border == "double":
+        inset = 2.0
+        commands.append(f"{x + inset:.2f} {y + inset:.2f} {width - 2 * inset:.2f} {height - 2 * inset:.2f} re S")
+    commands.append("Q")
+    overlay = PageObject.create_blank_page(width=float(sheet.mediabox.width), height=float(sheet.mediabox.height))
+    stream = DecodedStreamObject()
+    stream.set_data(chr(10).join(commands).encode())
+    overlay[NameObject("/Contents")] = stream
+    sheet.merge_page(overlay)
+
+
+def _compose_sheets(source: Path, pages: list[int], spec: PrintSpec, target: Path) -> list[bool]:
+    """把选中的页按纸张方向、每张页数、边框和缩放排到纸上，返回哪些纸上的内容是转着的。
+
+    缩放为“实际大小”时不缩放，只把页面居中放到格子里，超出纸张的部分会被裁掉。
+    默认按格子等比缩放；页面比例和格子差得多时把页面转 90°，让内容尽量占满。
+    """
+    from pypdf import PdfReader, PdfWriter, Transformation
+
+    reader = PdfReader(str(source))
+    page_width, page_height = (A4_POINTS[1], A4_POINTS[0]) if spec.orientation == "landscape" else A4_POINTS
+    inner_width, inner_height = page_width - 2 * PRINT_MARGIN, page_height - 2 * PRINT_MARGIN
+    rows, columns = _SHEET_GRID[spec.number_up]
+    cell_width, cell_height = inner_width / columns, inner_height / rows
+    order = _sheet_slots(spec.number_up, spec.layout)
+    writer = PdfWriter()
+    turned = []
+    for start in range(0, len(pages), spec.number_up):
+        sheet = writer.add_blank_page(width=page_width, height=page_height)
+        sheet_turned = False
+        for slot, number in enumerate(pages[start:start + spec.number_up]):
+            row, column = order[slot]
+            x = PRINT_MARGIN + column * cell_width
+            y = PRINT_MARGIN + (rows - 1 - row) * cell_height
+            page = reader.pages[number - 1]
+            page.transfer_rotation_to_content()
+            box = page.cropbox
+            width, height = float(box.width), float(box.height)
+            left, bottom = float(box.left), float(box.bottom)
+            if spec.scaling == "none":
+                factor, angle = 1.0, 0
+            else:
+                straight = min(cell_width / width, cell_height / height)
+                sideways = min(cell_width / height, cell_height / width)
+                factor, angle = (sideways, 90) if sideways > straight + 1e-6 else (straight, 0)
+            if angle:
+                sheet_turned = True
+            center_x, center_y = x + cell_width / 2, y + cell_height / 2
+            matrix = _multiply(
+                _multiply(_multiply(_shift(center_x, center_y), _rotate(angle)), _scale(factor)),
+                _multiply(_shift(-width / 2, -height / 2), _shift(-left, -bottom)),
+            )
+            sheet.merge_transformed_page(page, Transformation(matrix))
+            if spec.border != "none":
+                _draw_border(sheet, x, y, cell_width, cell_height, spec.border)
+        turned.append(sheet_turned)
+    with target.open("wb") as out:
+        writer.write(out)
+    return turned
+
+
+def _physical_pdf(logical: Path, target: Path) -> None:
+    """把横向排好的纸顺时针转 90° 放回竖版 A4——打印机只会竖着进纸，出纸后把纸转过来看。"""
+    from pypdf import PdfReader, PdfWriter, Transformation
+
+    reader = PdfReader(str(logical))
+    writer = PdfWriter()
+    for page in reader.pages:
+        width, height = float(page.mediabox.width), float(page.mediabox.height)
+        physical = writer.add_blank_page(width=height, height=width)
+        physical.merge_transformed_page(page, Transformation(_multiply(_shift(0, width), _rotate(-90))))
+    with target.open("wb") as out:
+        writer.write(out)
+
+
 def _prepare_job(staged: Staged, spec: PrintSpec) -> tuple[Path, dict[str, str]]:
     """按参数准备好要提交的文件和 CUPS 选项。
 
-    PDF 的页码、奇偶页和逆序由 LanPrint 自己选好页，CUPS 只负责拼版：
-    这样“偶数页”不会像 CUPS 那样在末尾多出一张空白，逆序也才有办法实现。
-    文本和 PostScript 选不了页，读不出页数的 PDF 也一样，它们把选项原样交给 CUPS。
+    PDF 由 LanPrint 自己选页、排版，交给 CUPS 的已经是“一张纸一页”的文件，
+    所以只发份数。文本、PostScript 和读不出页数的 PDF 排不了版，仍把选项交给 CUPS。
     """
     if not staged.is_pdf or not staged.pages:
         return staged.path, spec.cups_options()
     pages = spec.selected_pages(staged.pages)
     if not pages:
         raise PrintError("所选的页码范围里没有可打印的页")
-    if pages == list(range(1, staged.pages + 1)):
-        return staged.path, spec.cups_options(pages_selected=True)
+    composed = staged.workdir / "composed.pdf"
     try:
-        return _extract_pages(staged.path, pages, staged.workdir), spec.cups_options(pages_selected=True)
+        _compose_sheets(staged.path, pages, spec, composed)
+        path = composed
+        if spec.orientation == "landscape":
+            physical = staged.workdir / "composed-print.pdf"
+            _physical_pdf(composed, physical)
+            path = physical
+        return path, {"copies": str(spec.copies), "print-scaling": "none"}
     except Exception as exc:
-        # 这个 PDF 拆不了页（加密、结构损坏等），退回让 CUPS 按选项选页
-        LOG.warning("无法按页码拆分 PDF，改由 CUPS 选页：%s", exc)
-        return staged.path, spec.cups_options()
+        # 这个 PDF 排不了版（加密、结构损坏等），退回让 CUPS 按选项处理
+        LOG.warning("无法按设置排版，改由 CUPS 处理：%s", exc)
+        composed.unlink(missing_ok=True)
+        if pages == list(range(1, staged.pages + 1)):
+            return staged.path, spec.cups_options()
+        try:
+            return _extract_pages(staged.path, pages, staged.workdir), spec.cups_options(pages_selected=True)
+        except Exception as split_exc:
+            LOG.warning("无法按页码拆分 PDF，改由 CUPS 选页：%s", split_exc)
+            return staged.path, spec.cups_options()
 
 
 def submit_staged(staged: Staged, form, cfg: Config, client: str) -> dict:
@@ -818,47 +959,16 @@ def discard_preview(preview_id: str, cfg: Config) -> None:
 def _layout_token(pages: list[int], spec: PrintSpec) -> str:
     """同一份文件、同样的选页和版式设置得到同一个编号，生成一次就能反复用。"""
     payload = json.dumps(
-        [pages, spec.number_up, spec.layout, spec.border, spec.orientation, spec.scaling],
+        ["compose-1", pages, spec.number_up, spec.layout, spec.border, spec.orientation, spec.scaling],
         ensure_ascii=False,
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 
-def _filter_sheets(source: Path, spec: PrintSpec, target: Path, cfg: Config) -> bool:
-    """用 CUPS 自己的 pdftopdf 按设置生成拼版后的 PDF——和真正打印时走的是同一个过滤器。"""
-    ppd = cfg.state_dir / "queue.ppd"
-    exe = shutil.which("pdftopdf") or "/usr/lib/cups/filter/pdftopdf"
-    if not ppd.is_file() or not Path(exe).is_file():
-        return False
-    options = " ".join(
-        f"{key}={value}" for key, value in spec.cups_options(pages_selected=True).items() if key != "copies"
-    ).strip()
-    env = {
-        "CONTENT_TYPE": "application/pdf", "OUTPUT_TYPE": "printer/preview",
-        "FINAL_CONTENT_TYPE": "application/vnd.cups-raster",
-        "CUPS_DATADIR": "/usr/share/cups", "CUPS_SERVERBIN": "/usr/lib/cups", "CUPS_SERVERROOT": "/etc/cups",
-        "PATH": "/usr/lib/cups/filter:/usr/bin:/usr/sbin:/bin", "PPD": str(ppd), "CHARSET": "utf-8",
-    }
-    try:
-        with source.open("rb") as src, target.open("wb") as dst:
-            proc = subprocess.run(
-                [exe, "1", "lanprint", "preview", "1", f"copies=1 {options}".strip()],
-                stdin=src, stdout=dst, env=env, stderr=subprocess.DEVNULL, timeout=120,
-            )
-    except (OSError, subprocess.TimeoutExpired):
-        target.unlink(missing_ok=True)
-        return False
-    if proc.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
-        target.unlink(missing_ok=True)
-        return False
-    return True
-
-
 def preview_layout(preview_id: str, params, cfg: Config) -> dict:
-    """按当前的打印设置算出每一张纸长什么样。
+    """按当前的打印设置排好每一张纸，返回每一张的尺寸和它上面有哪些页。
 
-    选页和拼版都用和打印时相同的代码：先选页，再交给 CUPS 的 pdftopdf 拼版、旋转、缩放、加边框。
-    返回每一张的尺寸和它上面有哪些页，页面用这些信息显示缩略图。
+    排版用的是和真正打印时同一个函数，所以预览里看到的就是交给打印机的那份文件。
     """
     directory, meta = _preview_record(preview_id, cfg)
     if not meta["is_pdf"] or not meta["pages"]:
@@ -874,33 +984,32 @@ def preview_layout(preview_id: str, params, cfg: Config) -> dict:
 
     token = _layout_token(pages, spec)
     sheets_pdf = directory / f"layout-{token}.pdf"
-    if not sheets_pdf.is_file():
-        source = directory / meta["file"]
-        if pages != list(range(1, meta["pages"] + 1)):
-            try:
-                source = _extract_pages(source, pages, directory, f"selected-{token}.pdf")
-            except Exception as exc:
-                LOG.warning("无法按页码拆分 PDF，改用 CUPS 在打印时选页：%s", exc)
-                raise PrintError("这个文件无法按页码预览，请直接打印", 422) from exc
-        if not _filter_sheets(source, spec, sheets_pdf, cfg):
-            raise PrintError("服务器上生成打印效果预览失败，可以直接打印", 503)
+    info_file = directory / f"layout-{token}.json"
+    if not sheets_pdf.is_file() or not info_file.is_file():
+        try:
+            turned = _compose_sheets(directory / meta["file"], pages, spec, sheets_pdf)
+        except Exception as exc:
+            sheets_pdf.unlink(missing_ok=True)
+            LOG.warning("无法按打印设置排版：%s", exc)
+            raise PrintError("这个文件无法按当前设置排版，可以直接打印或换一份 PDF 再试", 422) from exc
+        info_file.write_text(json.dumps({"turned": turned}), encoding="utf-8")
         # 设置改过以后，旧的预览文件和图片就没用了
-        for old in directory.glob("layout-*.pdf"):
-            if old != sheets_pdf:
+        for old in directory.glob("layout-*"):
+            if old != sheets_pdf and old != info_file:
                 old.unlink(missing_ok=True)
         for old in (directory / "sheets").glob("*.png"):
             if not old.name.startswith(f"{token}-"):
                 old.unlink(missing_ok=True)
-
-    sizes = pdf_page_sizes(sheets_pdf)
-    groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
-    # 拼版或横向时内容可能被旋转，页面按张提示“出纸后转纸阅读”（文档里横竖页混排时只有一部分要转）
     try:
-        from pypdf import PdfReader
-
-        rotated = [page.rotation % 180 != 0 for page in PdfReader(str(sheets_pdf)).pages]
-    except Exception:
-        rotated = []
+        turned = [bool(value) for value in json.loads(info_file.read_text(encoding="utf-8"))["turned"]]
+    except (OSError, ValueError, KeyError, TypeError):
+        turned = []
+    sizes = pdf_page_sizes(sheets_pdf) or []
+    count = len(sizes) or math.ceil(len(pages) / spec.number_up)
+    turned = (turned + [False] * count)[:count]
+    # 横向的纸是横着的，打印机只能竖着进纸，出纸后转 90° 才正
+    rotated = [True] * count if spec.orientation == "landscape" else turned
+    groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
     return {
         "token": token,
         "sheets": len(groups),

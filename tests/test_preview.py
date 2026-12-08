@@ -121,10 +121,11 @@ def test_rejects_bad_print_options(options):
 
 
 def test_print_stream_extracts_selected_pages(tmp_path, monkeypatch, no_trimming):
+    pypdf = pytest.importorskip("pypdf")
     seen = {}
 
     def fake_submit(path, title, options, printer):
-        seen.update(name=path.name, pages=page_numbers(path), options=options)
+        seen.update(name=Path(path).name, sheets=len(pypdf.PdfReader(str(path)).pages), options=options)
         return 7
 
     monkeypatch.setattr(printing, "submit", fake_submit)
@@ -137,36 +138,41 @@ def test_print_stream_extracts_selected_pages(tmp_path, monkeypatch, no_trimming
     )
 
     assert result["job_id"] == 7 and result["title"] == "文件.PDF"
-    # 只含选中的页，按原顺序；页码和奇偶不再交给 CUPS
+    # 选中的 4 页已经按设置排成 2 张，交给 CUPS 的只有份数
     assert seen == {
-        "name": "selected.pdf", "pages": [2, 3, 4, 6],
-        "options": {"copies": "3", "number-up": "2", "number-up-layout": "tblr"},
+        "name": "composed.pdf", "sheets": 2,
+        "options": {"copies": "3", "print-scaling": "none"},
     }
     assert list((tmp_path / "spool").iterdir()) == []
 
 
 def test_print_stream_applies_odd_even_and_reverse(tmp_path, monkeypatch, no_trimming):
-    seen = {}
+    pypdf = pytest.importorskip("pypdf")
+    seen = []
 
     def fake_submit(path, title, options, printer):
-        seen.update(pages=page_numbers(path), options=options)
+        seen.append((len(pypdf.PdfReader(str(path)).pages), options))
         return 1
 
     monkeypatch.setattr(printing, "submit", fake_submit)
     source = pdf_with_pages(tmp_path / "in.pdf", 6)
 
     print_stream(io.BytesIO(source.read_bytes()), "文件.pdf", {"page_set": "odd"}, make_config(tmp_path), "")
-    assert seen == {"pages": [1, 3, 5], "options": {"copies": "1"}}
-
     print_stream(io.BytesIO(source.read_bytes()), "文件.pdf", {"reverse": "1"}, make_config(tmp_path), "")
-    assert seen == {"pages": [6, 5, 4, 3, 2, 1], "options": {"copies": "1"}}
+
+    # 3 张奇数页、6 页逆序，各排成同样多的纸
+    assert seen == [
+        (3, {"copies": "1", "print-scaling": "none"}),
+        (6, {"copies": "1", "print-scaling": "none"}),
+    ]
 
 
 def test_all_pages_in_order_are_submitted_as_uploaded(tmp_path, monkeypatch, no_trimming):
+    pypdf = pytest.importorskip("pypdf")
     seen = {}
 
     def fake_submit(path, title, options, printer):
-        seen.update(name=path.name, options=options)
+        seen.update(name=Path(path).name, sheets=len(pypdf.PdfReader(str(path)).pages), options=options)
         return 1
 
     monkeypatch.setattr(printing, "submit", fake_submit)
@@ -174,8 +180,8 @@ def test_all_pages_in_order_are_submitted_as_uploaded(tmp_path, monkeypatch, no_
 
     print_stream(io.BytesIO(source.read_bytes()), "文件.pdf", {"page_ranges": "1-999"}, make_config(tmp_path), "")
 
-    # 没有要排除的页，不用另存一份
-    assert seen == {"name": "upload", "options": {"copies": "1"}}
+    # 每页一张，排好后交给 CUPS
+    assert seen == {"name": "composed.pdf", "sheets": 6, "options": {"copies": "1", "print-scaling": "none"}}
 
 
 def test_nothing_to_print_is_reported_instead_of_submitting_an_empty_job(tmp_path, monkeypatch, no_trimming):
@@ -301,7 +307,7 @@ def test_print_preview_submits_the_staged_file_and_removes_it(tmp_path, monkeypa
     result = printing.print_preview(preview["id"], {"page_ranges": "2,4", "copies": "2"}, cfg, "10.0.0.9")
 
     assert result == {"job_id": 99, "title": "登记表.pdf", "blank_pages_removed": 0, "layout_warning": ""}
-    assert submitted == [("selected.pdf", directory, "登记表.pdf", {"copies": "2"})]
+    assert submitted == [("composed.pdf", directory, "登记表.pdf", {"copies": "2", "print-scaling": "none"})]
     assert printing.lookup(99) == {"client": "10.0.0.9"}
     # 打印过了，服务器上不再留这份文件
     assert not directory.exists()
@@ -421,7 +427,7 @@ def test_preview_then_print_over_http(tmp_path, client):
     assert res.get_json() == {
         "message": "已提交打印", "job_id": 99, "title": "登记表.pdf", "blank_pages_removed": 0, "layout_warning": "",
     }
-    assert submitted == [("selected.pdf", {"copies": "1"})]
+    assert submitted == [("composed.pdf", {"copies": "1", "print-scaling": "none"})]
     # 打印过以后预览就删了
     assert browser.get(f"/api/previews/{preview['id']}/pages/1", headers=headers).status_code == 404
 
@@ -444,96 +450,87 @@ def test_print_rejects_an_unknown_preview(tmp_path, client):
     assert submitted == []
 
 
-# ------------------------------------------------------------ 按设置生成的出纸预览
+# ------------------------------------------------------------ 按设置排好的出纸预览
 
 
-@pytest.fixture
-def fake_sheets(monkeypatch):
-    """替身：不跑真的 pdftopdf，按每张几页生成同样张数的空白 PDF。"""
-    calls = []
-
-    def fake(source, spec, target, cfg):
-        calls.append(spec)
-        pypdf = pytest.importorskip("pypdf")
-        total = len(pypdf.PdfReader(str(source)).pages)
-        count = (total + spec.number_up - 1) // spec.number_up
-        writer = pypdf.PdfWriter()
-        for _ in range(count):
-            writer.add_blank_page(width=595, height=842)
-        with target.open("wb") as out:
-            writer.write(out)
-        return True
-
-    monkeypatch.setattr(printing, "_filter_sheets", fake)
-    return calls
+def wide_pdf(path, count):
+    """横版页面（595×397），和电子发票一样宽比高小。"""
+    pypdf = pytest.importorskip("pypdf")
+    writer = pypdf.PdfWriter()
+    for _ in range(count):
+        writer.add_blank_page(width=595, height=397)
+    with Path(path).open("wb") as out:
+        writer.write(out)
+    return Path(path)
 
 
-def test_preview_layout_builds_sheets_and_reuses_them(tmp_path, no_trimming, fake_sheets):
+def layout_of(cfg, preview, **params):
+    return printing.preview_layout(preview["id"], params, cfg)
+
+
+def test_preview_layout_builds_sheets_and_reuses_them(tmp_path, no_trimming):
     cfg, preview = make_preview(tmp_path, count=6)
 
-    layout = printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)
+    layout = layout_of(cfg, preview, number_up="2")
 
     assert layout["sheets"] == 3 and layout["groups"] == [[1, 2], [3, 4], [5, 6]]
     assert layout["printed_pages"] == 6 and layout["total_pages"] == 6
-    assert len(layout["page_sizes"]) == 3
-    assert layout["rotated"] == [False, False, False]  # 逐张标注内容有没有被旋转
-    assert len(fake_sheets) == 1
-    # 同样的设置再来一次，直接用生成好的，不再跑过滤器
-    assert printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)["token"] == layout["token"]
-    assert len(fake_sheets) == 1
-    # 改了设置就重新生成，编号也变了
-    other = printing.preview_layout(preview["id"], {"number_up": "2", "layout": "tblr"}, cfg)
-    assert other["token"] != layout["token"] and len(fake_sheets) == 2
-    # 旧的那份已经删掉
-    assert sorted(path.name for path in (cfg.spool_dir / "previews" / preview["id"]).glob("layout-*.pdf")) == [f"layout-{other['token']}.pdf"]
+    assert [(round(width), round(height)) for width, height in layout["page_sizes"]] == [(595, 842)] * 3
+    # 测试用的页面是竖长条（500×842），放在上下两格里要转 90° 才放得下
+    assert layout["rotated"] == [True, True, True]
+    directory = cfg.spool_dir / "previews" / preview["id"]
+    produced = directory / f"layout-{layout['token']}.pdf"
+    assert produced.is_file()
+    # 同样的设置再来一次，直接用排好的文件
+    assert layout_of(cfg, preview, number_up="2")["token"] == layout["token"]
+    # 改了设置就重新排版，编号也变了，旧的删掉
+    other = layout_of(cfg, preview, number_up="4", layout="tblr")
+    assert other["token"] != layout["token"] and other["sheets"] == 2
+    assert sorted(path.name for path in directory.glob("layout-*.pdf")) == [f"layout-{other['token']}.pdf"]
 
 
-def test_preview_layout_applies_selection_and_reverse(tmp_path, no_trimming, fake_sheets):
+def test_preview_layout_applies_selection_and_reverse(tmp_path, no_trimming):
     cfg, preview = make_preview(tmp_path, count=6)
 
-    layout = printing.preview_layout(
-        preview["id"], {"page_ranges": "2-5", "page_set": "odd", "reverse": "1", "number_up": "2"}, cfg)
+    layout = layout_of(cfg, preview, page_ranges="2-5", page_set="odd", reverse="1", number_up="2")
 
     # 2-5 的奇数页是 3、5，逆序后是 5、3，每张 2 页 → 一张
     assert layout["groups"] == [[5, 3]] and layout["sheets"] == 1
-    assert fake_sheets[-1].number_up == 2 and fake_sheets[-1].reverse is True
 
 
-def test_preview_layout_uses_the_print_options(tmp_path, no_trimming, fake_sheets):
+def test_preview_layout_uses_the_print_options(tmp_path, no_trimming):
     cfg, preview = make_preview(tmp_path, count=4)
 
-    printing.preview_layout(
-        preview["id"],
-        {"number_up": "4", "layout": "btlr", "border": "double", "orientation": "landscape", "scaling": "none"},
-        cfg,
-    )
+    layout = layout_of(
+        cfg, preview, number_up="4", layout="btlr", border="double", orientation="landscape", scaling="none")
 
-    spec = fake_sheets[-1]
-    assert (spec.number_up, spec.layout, spec.border, spec.orientation, spec.scaling) == (
-        4, "btlr", "double", "landscape", "none")
+    assert [(round(width), round(height)) for width, height in layout["page_sizes"]] == [(842, 595)]
+    assert layout["rotated"] == [True]  # 横向的纸出纸后要转 90° 才正
 
 
-def test_preview_layout_rejects_an_empty_selection(tmp_path, no_trimming, fake_sheets):
+def test_preview_layout_rejects_an_empty_selection(tmp_path, no_trimming):
     cfg, preview = make_preview(tmp_path, count=6)
 
     with pytest.raises(PrintError) as exc:
-        printing.preview_layout(preview["id"], {"page_ranges": "9"}, cfg)
+        layout_of(cfg, preview, page_ranges="9")
     assert "没有可打印的页" in str(exc.value)
-    assert fake_sheets == []
 
 
-def test_preview_layout_reports_when_the_filter_is_unavailable(tmp_path, no_trimming, monkeypatch):
+def test_preview_layout_reports_when_composing_fails(tmp_path, no_trimming, monkeypatch):
     cfg, preview = make_preview(tmp_path, count=6)
-    monkeypatch.setattr(printing, "_filter_sheets", lambda *args: False)
 
+    def broken(*args):
+        raise RuntimeError("坏文件")
+
+    monkeypatch.setattr(printing, "_compose_sheets", broken)
     with pytest.raises(PrintError) as exc:
-        printing.preview_layout(preview["id"], {}, cfg)
-    assert exc.value.status == 503
+        layout_of(cfg, preview)
+    assert exc.value.status == 422
 
 
-def test_preview_sheet_renders_once(tmp_path, no_trimming, fake_sheets, fake_render):
+def test_preview_sheet_renders_once(tmp_path, no_trimming, fake_render):
     cfg, preview = make_preview(tmp_path, count=4)
-    layout = printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)
+    layout = layout_of(cfg, preview, number_up="2")
 
     image = printing.preview_sheet(preview["id"], layout["token"], 1, cfg)
 
@@ -548,7 +545,7 @@ def test_preview_sheet_renders_once(tmp_path, no_trimming, fake_sheets, fake_ren
         assert exc.value.status == 404
 
 
-def test_layout_and_sheet_over_http(tmp_path, client, fake_sheets):
+def test_layout_and_sheet_over_http(tmp_path, client):
     browser, headers, _, rendered = client
     source = pdf_with_pages(tmp_path / "source.pdf", 6)
     preview = upload(browser, source, headers=headers).get_json()
@@ -562,3 +559,49 @@ def test_layout_and_sheet_over_http(tmp_path, client, fake_sheets):
     image = browser.get(f"/api/previews/{preview['id']}/sheets/{layout['token']}/1", headers=headers)
     assert image.status_code == 200 and image.mimetype == "image/png" and image.data == b"png"
     assert browser.get(f"/api/previews/{preview['id']}/sheets/{layout['token']}/9", headers=headers).status_code == 404
+
+
+# -------------------------------------------------------------------- 自己排版
+
+
+def test_compose_landscape_uses_a_landscape_sheet(tmp_path):
+    source = wide_pdf(tmp_path / "wide.pdf", 2)
+    target = tmp_path / "out.pdf"
+
+    turned = printing._compose_sheets(source, [1, 2], parse_print_spec("1", "", orientation="landscape"), target)
+
+    assert [(round(width), round(height)) for width, height in printing.pdf_page_sizes(target)] == [(842, 595)] * 2
+    assert turned == [False, False]
+
+
+def test_compose_rotates_wide_pages_on_portrait_paper(tmp_path):
+    source = wide_pdf(tmp_path / "wide.pdf", 2)
+    target = tmp_path / "out.pdf"
+
+    turned = printing._compose_sheets(source, [1, 2], parse_print_spec("1", ""), target)
+
+    assert [(round(width), round(height)) for width, height in printing.pdf_page_sizes(target)] == [(595, 842)] * 2
+    # 横版内容为了占满竖纸被转了 90°，出纸后要转纸阅读
+    assert turned == [True, True]
+
+
+def test_compose_two_up_stacks_pages_vertically(tmp_path):
+    source = wide_pdf(tmp_path / "wide.pdf", 4)
+    target = tmp_path / "out.pdf"
+
+    turned = printing._compose_sheets(source, [1, 2, 3, 4], parse_print_spec("1", "", number_up="2"), target)
+
+    assert len(printing.pdf_page_sizes(target)) == 2
+    # 竖纸上上下两格，内容保持正立，不需要转纸
+    assert turned == [False, False]
+
+
+def test_compose_physical_turns_the_landscape_sheet(tmp_path):
+    source = wide_pdf(tmp_path / "wide.pdf", 2)
+    spec = parse_print_spec("1", "", orientation="landscape")
+    logical, physical = tmp_path / "logical.pdf", tmp_path / "physical.pdf"
+
+    printing._compose_sheets(source, [1, 2], spec, logical)
+    printing._physical_pdf(logical, physical)
+
+    assert [(round(width), round(height)) for width, height in printing.pdf_page_sizes(physical)] == [(595, 842)] * 2

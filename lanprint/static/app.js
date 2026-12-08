@@ -63,7 +63,6 @@
     reverse: $("reverse"),
     layout: $("layout"),
     layoutRow: $("layout-row"),
-    orientationRow: $("orientation-row"),
     printBtn: $("print-btn"),
     fileTabs: $("file-tabs"),
     zoomBtn: $("zoom-btn"),
@@ -220,13 +219,11 @@
     };
   }
 
-  // 每张 2 页时总是左右并排，“页面顺序”没有区别；拼版时纸张方向由拼版决定。这两项用不上就收起来
+  // 每张 1、2 页时“页面顺序”没有区别，收起来；纸张方向在拼版时仍然有用
   function updateOptionStates() {
     const nUp = Number(checked("number-up").value);
     els.layoutRow.hidden = nUp < 4;
-    els.orientationRow.hidden = nUp > 1;
     if (nUp < 4) els.layout.value = "lrtb";
-    if (nUp > 1) document.getElementById("orientation-portrait").checked = true; // 收起来的值要和实际行为一致
   }
 
   function refreshRangesField() {
@@ -716,7 +713,7 @@
     }
   }
 
-  // 每次设置变化都请服务器用 CUPS 的过滤器重新拼版，拿到每一张纸的样子
+  // 每次设置变化都请服务器按新设置重新排版，拿到每一张纸的样子
   async function requestLayout(item) {
     const params = layoutParams();
     const seq = (item.layoutSeq += 1);
