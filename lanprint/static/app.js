@@ -345,7 +345,7 @@
     item.printError = null;
     item.preview = null;
     report("正在上传…");
-    item.pending = postForm("/api/previews", form, report, "转换中…")
+    item.pending = postForm("/api/previews", form, report, "正在转换，页数多的文档可能要十几秒…")
       .then((preview) => {
         item.preview = preview;
         if (preview.pages) requestLayout(item);

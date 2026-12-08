@@ -11,7 +11,7 @@ import threading
 import time
 import uuid
 import zipfile
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 try:
@@ -643,6 +643,15 @@ def _sheet_slots(number_up, layout):
     return slots
 
 
+def _page_turned(width, height, cell_width, cell_height, scaling):
+    """页面放进格子里时要不要转 90°（横版内容放进竖格子时利用率更高）。"""
+    if scaling == "none":
+        return False
+    straight = min(cell_width / width, cell_height / height)
+    sideways = min(cell_width / height, cell_height / width)
+    return sideways > straight + 1e-6
+
+
 def _draw_border(sheet, x, y, width, height, border):
     """在格子的边界画一圈线（双线是两圈）。"""
     from pypdf import PageObject
@@ -688,12 +697,12 @@ def _compose_sheets(source: Path, pages: list[int], spec: PrintSpec, target: Pat
             box = page.cropbox
             width, height = float(box.width), float(box.height)
             left, bottom = float(box.left), float(box.bottom)
-            if spec.scaling == "none":
+            if _page_turned(width, height, cell_width, cell_height, spec.scaling):
+                factor, angle = min(cell_width / height, cell_height / width), 90
+            elif spec.scaling == "none":
                 factor, angle = 1.0, 0
             else:
-                straight = min(cell_width / width, cell_height / height)
-                sideways = min(cell_width / height, cell_height / width)
-                factor, angle = (sideways, 90) if sideways > straight + 1e-6 else (straight, 0)
+                factor, angle = min(cell_width / width, cell_height / height), 0
             if angle:
                 sheet_turned = True
             center_x, center_y = x + cell_width / 2, y + cell_height / 2
@@ -924,9 +933,10 @@ def _layout_token(pages: list[int], spec: PrintSpec) -> str:
 
 
 def preview_layout(preview_id: str, params, cfg: Config) -> dict:
-    """按当前的打印设置排好每一张纸，返回每一张的尺寸和它上面有哪些页。
+    """算出每一张纸上有哪些页、多大、要不要转纸，不排整份文件。
 
-    排版用的是和真正打印时同一个函数，所以预览里看到的就是交给打印机的那份文件。
+    真正打开某一张时才用排那一张（见 preview_sheet）。几十页的文档打开第一页时，
+    不用等所有页都排一遍。
     """
     directory, meta = _preview_record(preview_id, cfg)
     if not meta["is_pdf"] or not meta["pages"]:
@@ -941,37 +951,40 @@ def preview_layout(preview_id: str, params, cfg: Config) -> dict:
         raise PrintError("所选的页码范围里没有可打印的页")
 
     token = _layout_token(pages, spec)
-    sheets_pdf = directory / f"layout-{token}.pdf"
-    info_file = directory / f"layout-{token}.json"
-    if not sheets_pdf.is_file() or not info_file.is_file():
-        try:
-            turned = _compose_sheets(directory / meta["file"], pages, spec, sheets_pdf)
-        except Exception as exc:
-            sheets_pdf.unlink(missing_ok=True)
-            LOG.warning("无法按打印设置排版：%s", exc)
-            raise PrintError("这个文件无法按当前设置排版，可以直接打印或换一份 PDF 再试", 422) from exc
-        info_file.write_text(json.dumps({"turned": turned}), encoding="utf-8")
-        # 设置改过以后，旧的预览文件和图片就没用了
+    record_file = directory / f"layout-{token}.json"
+    if not record_file.is_file():
+        # 记下这次选了哪些页、用了什么设置，翻页时按它排那一张
+        record_file.write_text(
+            json.dumps({"pages": pages, "spec": asdict(spec)}, ensure_ascii=False), encoding="utf-8")
         for old in directory.glob("layout-*"):
-            if old != sheets_pdf and old != info_file:
+            if old != record_file:
                 old.unlink(missing_ok=True)
         for old in (directory / "sheets").glob("*.png"):
             if not old.name.startswith(f"{token}-"):
                 old.unlink(missing_ok=True)
-    try:
-        turned = [bool(value) for value in json.loads(info_file.read_text(encoding="utf-8"))["turned"]]
-    except (OSError, ValueError, KeyError, TypeError):
-        turned = []
-    sizes = pdf_page_sizes(sheets_pdf) or []
-    count = len(sizes) or math.ceil(len(pages) / spec.number_up)
-    turned = (turned + [False] * count)[:count]
-    # 横向的纸是横着的，打印机只能竖着进纸，出纸后转 90° 才正
-    rotated = [True] * count if spec.orientation == "landscape" else turned
+
+    page_width, page_height = (A4_POINTS[1], A4_POINTS[0]) if spec.orientation == "landscape" else A4_POINTS
+    rows, columns = _SHEET_GRID[spec.number_up]
+    cell_width = (page_width - 2 * PRINT_MARGIN) / columns
+    cell_height = (page_height - 2 * PRINT_MARGIN) / rows
     groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
+    source_sizes = meta.get("page_sizes") or []
+    rotated = []
+    for group in groups:
+        if spec.orientation == "landscape":
+            rotated.append(True)  # 横向的纸打印在竖纸上，出纸后要转 90°
+            continue
+        turned = False
+        for number in group:
+            size = source_sizes[number - 1] if number - 1 < len(source_sizes) else A4_POINTS
+            if _page_turned(size[0], size[1], cell_width, cell_height, spec.scaling):
+                turned = True
+                break
+        rotated.append(turned)
     return {
         "token": token,
         "sheets": len(groups),
-        "page_sizes": sizes,
+        "page_sizes": [[page_width, page_height] for _ in groups],
         "groups": groups,
         "printed_pages": len(pages),
         "total_pages": meta["pages"],
@@ -979,22 +992,46 @@ def preview_layout(preview_id: str, params, cfg: Config) -> dict:
     }
 
 
+def _stored_spec(record) -> PrintSpec:
+    """从预览记录里还原排版设置（只用到和排版有关的几项）。"""
+    stored = record["spec"]
+    return PrintSpec(
+        copies=1, ranges=(), page_set=stored.get("page_set", "all"), reverse=bool(stored.get("reverse")),
+        number_up=int(stored["number_up"]), layout=stored["layout"], border=stored["border"],
+        orientation=stored["orientation"], scaling=stored["scaling"],
+    )
+
+
 def preview_sheet(preview_id: str, token: str, sheet: int, cfg: Config, large: bool = False) -> Path:
-    """预览里第几张纸的图片。第一次访问时渲染，之后直接用渲染好的。"""
+    """预览里第几张纸的图片。第一次要看时只排这一张，之后直接用渲染好的。"""
     directory, meta = _preview_record(preview_id, cfg)
     if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
         raise PrintError("预览已更新，请重新加载", 404)
-    sheets_pdf = directory / f"layout-{token}.pdf"
-    if not sheets_pdf.is_file():
+    record_file = directory / f"layout-{token}.json"
+    try:
+        record = json.loads(record_file.read_text(encoding="utf-8"))
+        pages = [int(number) for number in record["pages"]]
+        spec = _stored_spec(record)
+    except (OSError, ValueError, KeyError, TypeError):
         raise PrintError("预览已更新，请重新加载", 404)
-    sizes = pdf_page_sizes(sheets_pdf) or []
-    if not 1 <= sheet <= len(sizes):
+    groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
+    if not 1 <= sheet <= len(groups):
         raise PrintError("没有这一张", 404)
+
     width = PREVIEW_WIDTH * (2 if large else 1)
     image = directory / "sheets" / f"{token}-{sheet}-{width}.png"
     if not image.is_file():
-        image.parent.mkdir(exist_ok=True)
-        render_pdf_page(sheets_pdf, sheet, image, width)
+        scratch = directory / f"sheet-{token}-{sheet}-{uuid.uuid4().hex}.pdf"
+        try:
+            _compose_sheets(directory / meta["file"], groups[sheet - 1], spec, scratch)
+        except Exception as exc:
+            LOG.warning("无法按打印设置排版：%s", exc)
+            raise PrintError("这一张排不出来，可以直接打印或换一份 PDF 再试", 422) from exc
+        try:
+            image.parent.mkdir(exist_ok=True)
+            render_pdf_page(scratch, 1, image, width)
+        finally:
+            scratch.unlink(missing_ok=True)
     return image
 
 

@@ -497,14 +497,16 @@ def test_preview_layout_builds_sheets_and_reuses_them(tmp_path, no_trimming):
     # 测试用的页面是竖长条（500×842），放在上下两格里要转 90° 才放得下
     assert layout["rotated"] == [True, True, True]
     directory = cfg.spool_dir / "previews" / preview["id"]
-    produced = directory / f"layout-{layout['token']}.pdf"
-    assert produced.is_file()
-    # 同样的设置再来一次，直接用排好的文件
+    record = directory / f"layout-{layout['token']}.json"
+    assert record.is_file()
+    # 同样的设置再来一次，还是同一个编号
     assert layout_of(cfg, preview, number_up="2")["token"] == layout["token"]
-    # 改了设置就重新排版，编号也变了，旧的删掉
+    # 改了设置就换一份记录，旧记录删掉
     other = layout_of(cfg, preview, number_up="4", layout="tblr")
     assert other["token"] != layout["token"] and other["sheets"] == 2
-    assert sorted(path.name for path in directory.glob("layout-*.pdf")) == [f"layout-{other['token']}.pdf"]
+    assert sorted(path.name for path in directory.glob("layout-*.json")) == [f"layout-{other['token']}.json"]
+    # 只是算张数，还没排任何一张纸
+    assert not list(directory.glob("*.pdf"))
 
 
 def test_preview_layout_applies_selection_and_reverse(tmp_path, no_trimming):
@@ -534,16 +536,43 @@ def test_preview_layout_rejects_an_empty_selection(tmp_path, no_trimming):
     assert "没有可打印的页" in str(exc.value)
 
 
-def test_preview_layout_reports_when_composing_fails(tmp_path, no_trimming, monkeypatch):
+def test_preview_sheet_reports_when_composing_fails(tmp_path, no_trimming, monkeypatch):
     cfg, preview = make_preview(tmp_path, count=6)
+    layout = layout_of(cfg, preview)
 
     def broken(*args):
         raise RuntimeError("坏文件")
 
     monkeypatch.setattr(printing, "_compose_sheets", broken)
     with pytest.raises(PrintError) as exc:
-        layout_of(cfg, preview)
+        printing.preview_sheet(preview["id"], layout["token"], 1, cfg)
     assert exc.value.status == 422
+
+
+def test_preview_layout_does_not_compose_until_a_sheet_is_opened(tmp_path, no_trimming, monkeypatch, fake_render):
+    cfg, preview = make_preview(tmp_path, count=6)
+    calls = []
+    real_compose = printing._compose_sheets
+
+    def counting(source, pages, spec, target):
+        calls.append(list(pages))
+        return real_compose(source, pages, spec, target)
+
+    monkeypatch.setattr(printing, "_compose_sheets", counting)
+    layout = layout_of(cfg, preview, number_up="2")
+
+    # 只算张数，不排整份文件：几十页的文档打开第一页时不用等所有页排一遍
+    assert calls == []
+
+    printing.preview_sheet(preview["id"], layout["token"], 1, cfg)
+    assert calls == [[1, 2]]
+
+    printing.preview_sheet(preview["id"], layout["token"], 2, cfg)
+    assert calls[-1] == [3, 4]
+
+    # 已经渲染过的那一张再看时不再排版
+    printing.preview_sheet(preview["id"], layout["token"], 1, cfg)
+    assert len(calls) == 2
 
 
 def test_preview_sheet_renders_once(tmp_path, no_trimming, fake_render):
