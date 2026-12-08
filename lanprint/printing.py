@@ -9,7 +9,6 @@ import shutil
 import subprocess
 import threading
 import time
-import unicodedata
 import uuid
 import zipfile
 from dataclasses import dataclass
@@ -40,12 +39,13 @@ PREVIEW_WIDTH = 1000  # 预览缩略图的宽度（像素）
 _PREVIEW_SWEEP_INTERVAL = 300  # 清理过期预览的最小间隔（秒）
 _PREVIEW_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 
-# 页面上“选择文件”允许的类型。只收文档，不收图片
+# 页面上“选择文件”允许的类型。只收能直接打印的文档，不收图片和纯文本
 ACCEPT_EXTENSIONS = (
     "pdf", "doc", "docx", "rtf", "odt", "xls", "xlsx", "csv", "ods",
-    "ppt", "pptx", "odp", "txt", "log", "md", "ps", "eps",
+    "ppt", "pptx", "odp", "ps", "eps",
 )
-TEXT_EXTENSIONS = {"txt", "text", "log", "md", "asc"}
+# 纯文本打出来是整页等宽字体，又没有预览，所以一律不收，提示用户先转成 PDF
+_TEXT_EXTENSIONS = {"txt", "text", "log", "md", "asc"}
 # 这些类型都先交给 LibreOffice 转成 PDF
 OFFICE_EXTENSIONS = {
     "doc", "docx", "dot", "dotx", "odt", "rtf",
@@ -80,12 +80,6 @@ _IMAGE_MAGICS = (
     b"II*\x00",  # TIFF
     b"MM\x00*",
 )
-_TEXT_BOMS = (
-    (b"\xff\xfe\x00\x00", "utf-32"),
-    (b"\x00\x00\xfe\xff", "utf-32"),
-    (b"\xff\xfe", "utf-16"),
-    (b"\xfe\xff", "utf-16"),
-)
 _RANGE_ITEM = re.compile(r"^(\d{1,5})(?:\s*-\s*(\d{1,5}))?$")
 
 # 用来认出“只剩一个居中页码”的页面。页码一般在页脚里，离纸底边不到 2.5 厘米；
@@ -102,9 +96,9 @@ _PAGE_NUMBER_INK = 0.001
 def classify(filename: str, head: bytes) -> tuple[str, str]:
     """判断文件该怎么处理，返回 (处理方式, 规范化扩展名)。
 
-    处理方式为 native（CUPS 按内容直接识别）、text（转成 UTF-8 再交给 CUPS）
-    或 office（先用 LibreOffice 转成 PDF）。内容优先于扩展名：改了后缀的 PDF
-    照样按 PDF 打印，图片和伪装成文档的其它二进制文件则被拒绝。
+    处理方式为 native（CUPS 按内容直接识别）或 office（先用 LibreOffice 转成 PDF）。
+    内容优先于扩展名：改了后缀的 PDF 照样按 PDF 打印，图片和伪装成文档的其它二进制
+    文件则被拒绝。纯文本没有预览、打印效果也差，一律拒绝。
     """
     ext = Path(filename.replace("\\", "/")).suffix.lower().lstrip(".")
     if b"%PDF-" in head[:1024]:
@@ -121,8 +115,8 @@ def classify(filename: str, head: bytes) -> tuple[str, str]:
         return "office", ext
     if head.startswith(b"{\\rtf"):
         return "office", "rtf"
-    if ext in TEXT_EXTENSIONS:
-        return "text", ext
+    if ext in _TEXT_EXTENSIONS:
+        raise PrintError("不支持文本文件，请先转成 PDF 再上传")
     raise PrintError(f"不支持的文件类型：.{ext or '无扩展名'}")
 
 
@@ -134,41 +128,6 @@ def clean_title(filename: str) -> str:
     while len(name.encode("utf-8")) > 200:
         name = name[:-1]
     return name
-
-
-def _looks_like_text(text: str) -> bool:
-    if not text:
-        return False
-    control = sum(1 for ch in text if unicodedata.category(ch) == "Cc" and ch not in "\t\r\n\f\v")
-    return control / len(text) < 0.01
-
-
-def decode_text(raw: bytes) -> str:
-    """识别常见编码并解码成文本：带 BOM 的 UTF-16/32、UTF-8，然后是 GB18030（GBK 的超集）。"""
-    try:
-        text = None
-        for bom, encoding in _TEXT_BOMS:
-            if raw.startswith(bom):
-                text = raw.decode(encoding)
-                break
-        if text is None:
-            try:
-                text = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                # GB18030 几乎能解开任何字节序列，解完还得看它像不像文本
-                text = raw.decode("gb18030", errors="replace")
-    except UnicodeDecodeError:
-        text = ""
-    text = text.lstrip("\ufeff")
-    if not _looks_like_text(text):
-        raise PrintError("无法识别文件的文本编码，或者它不是文本文件")
-    return text
-
-
-def normalize_text(raw: bytes, dst: Path) -> Path:
-    # 结尾的换行和换页符去掉，免得正文后面多出一张空白页
-    dst.write_text(decode_text(raw).rstrip(), encoding="utf-8", newline="\n")
-    return dst
 
 
 _soffice_lock = threading.Lock()
@@ -609,8 +568,6 @@ def stage(stream, filename: str, cfg: Config) -> Staged:
             path, blank_removed = trim_trailing_blank_pages(path, workdir)
             if ext in _WORD_EXTENSIONS:
                 warning = layout_warning(path, office_src, blank_removed)
-        elif kind == "text":
-            path = normalize_text(raw.read_bytes(), workdir / "document.txt")
         elif ext == "pdf":
             path, blank_removed = trim_trailing_blank_pages(raw, workdir)
         else:
@@ -770,7 +727,7 @@ def _prepare_job(staged: Staged, spec: PrintSpec) -> tuple[Path, dict[str, str]]
     """按参数准备好要提交的文件和 CUPS 选项。
 
     PDF 由 LanPrint 自己选页、排版，交给 CUPS 的已经是“一张纸一页”的文件，
-    所以只发份数。文本、PostScript 和读不出页数的 PDF 排不了版，仍把选项交给 CUPS。
+    所以只发份数。PostScript 和读不出页数的 PDF 排不了版，仍把选项交给 CUPS。
     """
     if not staged.is_pdf or not staged.pages:
         return staged.path, spec.cups_options()

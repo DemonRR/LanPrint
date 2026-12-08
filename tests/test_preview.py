@@ -198,8 +198,6 @@ def test_nothing_to_print_is_reported_instead_of_submitting_an_empty_job(tmp_pat
 @pytest.mark.parametrize(
     "filename,data",
     [
-        # 文本文件的页数要到打印服务排版时才知道
-        ("便签.txt", "你好\n".encode()),
         # 读不出页数的 PDF 交给 CUPS 去报错
         ("文件.pdf", b"%PDF-1.7\nnot really a pdf"),
     ],
@@ -238,17 +236,6 @@ def test_create_preview_keeps_the_file_on_the_server(tmp_path, no_trimming):
     assert page_numbers(directory / "upload") == [1, 2, 3]
 
 
-def test_text_files_have_no_page_preview(tmp_path):
-    cfg = make_config(tmp_path)
-
-    preview = printing.create_preview(io.BytesIO("你好\n".encode()), "便签.txt", cfg)
-
-    assert preview["is_pdf"] is False and preview["pages"] is None and preview["page_sizes"] is None
-    with pytest.raises(PrintError) as exc:
-        printing.preview_page(preview["id"], 1, cfg)
-    assert (exc.value.status, str(exc.value)) == (404, "这个文件没有页面预览")
-
-
 def test_failed_upload_leaves_nothing_behind(tmp_path):
     cfg = make_config(tmp_path)
 
@@ -263,6 +250,8 @@ def test_failed_upload_leaves_nothing_behind(tmp_path):
     [
         ("照片.jpg", bytes([0xFF, 0xD8, 0xFF, 0xE0]) + b"0" * 64, "不支持图片"),
         ("setup.exe", b"MZ" + bytes([0x90, 0x00]), "不支持的文件类型"),
+        ("说明.md", "你好\n".encode("gbk"), "不支持文本文件"),
+        ("便签.txt", "你好\n".encode("utf-8"), "不支持文本文件"),
     ],
 )
 def test_upload_rejects_files_that_cannot_be_printed(tmp_path, client, filename, data, message):
@@ -273,6 +262,16 @@ def test_upload_rejects_files_that_cannot_be_printed(tmp_path, client, filename,
     assert res.status_code == 400 and message in res.get_json()["error"]
     # 被拒的文件不会留在服务器上
     assert list((tmp_path / "spool").iterdir()) == []
+
+
+def test_page_only_offers_printable_file_types(tmp_path):
+    app = create_app(make_config(tmp_path))
+    page = app.test_client().get("/").get_data(as_text=True)
+
+    accept = re.search(r'data-accept="([^"]*)"', page).group(1)
+    assert ".pdf" in accept and ".docx" in accept and ".ps" in accept
+    for extension in (".txt", ".md", ".log", ".asc", ".text"):
+        assert extension not in accept
 
 
 def test_page_images_are_rendered_once_and_cached(tmp_path, no_trimming, fake_render):

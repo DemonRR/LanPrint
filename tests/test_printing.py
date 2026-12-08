@@ -10,7 +10,6 @@ from lanprint.printing import (
     PrintError,
     classify,
     clean_title,
-    decode_text,
     is_blank_page,
     parse_print_spec,
     print_stream,
@@ -44,9 +43,12 @@ def test_office_documents(filename, head):
     assert classify(filename, head)[0] == "office"
 
 
-@pytest.mark.parametrize("filename", ["便签.txt", "说明.md", "日志.log"])
-def test_plain_text(filename):
-    assert classify(filename, "你好\n".encode("gbk"))[0] == "text"
+@pytest.mark.parametrize("filename", ["便签.txt", "说明.md", "日志.log", "readme.text"])
+def test_text_files_are_rejected(filename):
+    # 纯文本没有预览、打印效果也差，选文件时就不收
+    with pytest.raises(PrintError) as exc:
+        classify(filename, "你好\n".encode("gbk"))
+    assert "不支持文本文件" in str(exc.value)
 
 
 @pytest.mark.parametrize(
@@ -83,21 +85,7 @@ def test_legacy_office_extensions_accept_any_content():
     assert classify("导出数据.xls", b"<html><table><tr><td>1</td></tr></table></html>")[0] == "office"
 
 
-# ------------------------------------------------------------------ 文本与标题
-
-
-def test_decode_text_common_encodings():
-    assert decode_text("中文 UTF-8\n".encode("utf-8")) == "中文 UTF-8\n"
-    assert decode_text(b"\xef\xbb\xbf" + "带 BOM".encode("utf-8")) == "带 BOM"
-    assert decode_text("中文 GBK\n".encode("gbk")) == "中文 GBK\n"
-    assert decode_text("中文 UTF-16\n".encode("utf-16")) == "中文 UTF-16\n"
-
-
-def test_decode_text_rejects_binary_and_empty():
-    with pytest.raises(PrintError):
-        decode_text(bytes(range(256)) * 4)
-    with pytest.raises(PrintError):
-        decode_text(b"")
+# ---------------------------------------------------------------------- 标题
 
 
 def test_clean_title():
@@ -263,25 +251,6 @@ def test_trim_skips_broken_pdf(tmp_path, monkeypatch):
 
 
 # ------------------------------------------------------------------ 完整提交流程
-
-
-def test_print_stream_normalizes_text(tmp_path, monkeypatch):
-    seen = {}
-
-    def fake_submit(path, title, options, printer):
-        seen.update(text=path.read_text(encoding="utf-8"), title=title, options=options)
-        return 42
-
-    monkeypatch.setattr(printing, "submit", fake_submit)
-    data = io.BytesIO("中文 GBK\r\n\f\f\n".encode("gbk"))
-
-    result = print_stream(data, "便签.txt", {}, make_config(tmp_path), "10.0.0.1")
-
-    assert result == {"job_id": 42, "title": "便签.txt", "blank_pages_removed": 0, "layout_warning": ""}
-    # 结尾的换行和换页符被去掉，免得多打出一张空白页
-    assert seen == {"text": "中文 GBK", "title": "便签.txt", "options": {"copies": "1"}}
-    # 临时文件必须清理掉
-    assert list((tmp_path / "spool").iterdir()) == []
 
 
 def test_print_stream_trims_converted_office_document(tmp_path, monkeypatch):
