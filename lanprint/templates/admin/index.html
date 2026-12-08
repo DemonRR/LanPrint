@@ -29,7 +29,7 @@
       {% if load_error %}
         <p class="error">{{ load_error }}</p>
       {% else %}
-        <p class="printer-line"><span class="badge {{ printer.badge }}">{{ printer.state_label }}</span>&nbsp; {{ printer.label }}（队列 {{ printer.name }}）</p>
+        <p class="printer-line"><span class="pill {{ printer.badge }}">{{ printer.state_label }}</span>&nbsp; {{ printer.label }}（队列 {{ printer.name }}）</p>
         {% if printer.reasons %}<p class="hint">状态原因：{{ printer.reasons | join("，") }}</p>{% endif %}
         {% if printer.message %}<p class="hint">最近消息：{{ printer.message }}</p>{% endif %}
       {% endif %}
@@ -99,7 +99,7 @@
             <tr>
               <td class="meta">{{ job.created | datetime }}</td>
               <td class="title">{{ job.title }}</td>
-              <td><span class="badge {{ job.badge }}">{{ job.state_label }}</span></td>
+              <td><span class="pill {{ job.badge }}">{{ job.state_label }}</span></td>
               <td class="meta">{{ job.pages }}</td>
               <td class="meta">{{ job.client or "—" }}</td>
               <td class="meta">

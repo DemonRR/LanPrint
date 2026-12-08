@@ -32,26 +32,61 @@
   };
   // 页码范围的写法，和服务器上校验用的是同一条规则
   const RANGE_ITEM = /^(\d{1,5})(?:\s*-\s*(\d{1,5}))?$/;
-  // 页面显示不出来时按 A4 的比例先占位
-  const FALLBACK_RATIO = [595, 842];
+  const A4 = [595, 842]; // 页面尺寸读不出来时按 A4 的比例先占位
+  // 服务器上普通预览图的宽度（像素），和 printing.PREVIEW_WIDTH 一致；屏幕上要显示得更宽时改取大图
+  const THUMB_WIDTH = 1000;
+  const SHEET_GAP = 28; // 纸和画布边缘至少留出的空白
+  const ICON = {
+    file: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
+    files: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7V5a2 2 0 0 1 2-2h4l5 5v9a2 2 0 0 1-2 2h-1"/><path d="M13 3v4h5"/><path d="M5 9h4l5 5v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1z"/></svg>',
+    check: '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>',
+    alert: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.5M12 16.5h.01"/></svg>',
+    info: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5.5M12 7.5h.01"/></svg>',
+    x: '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>',
+  };
+  // 文件名后缀 → 图标上的字和颜色
+  const FILE_BADGES = {
+    pdf: ["pdf", "PDF"], doc: ["doc", "W"], docx: ["doc", "W"], xls: ["xls", "X"], xlsx: ["xls", "X"],
+    csv: ["xls", "X"], ods: ["xls", "X"], ppt: ["ppt", "P"], pptx: ["ppt", "P"], odp: ["ppt", "P"],
+  };
+  const DOC_GLYPH = '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M4 1.5h5l3.5 3.5v9.5H4z"/><path d="M9 1.5V5h3.5"/></svg>';
 
   const els = {
     dropzone: $("dropzone"),
     fileInput: $("file-input"),
+    replaceBtn: $("replace-btn"),
     copies: $("copies"),
     ranges: $("page-ranges"),
+    rangesRow: $("ranges-row"),
+    rangesError: $("ranges-error"),
     pageSet: $("page-set"),
     reverse: $("reverse"),
-    nup: $("number-up"),
     layout: $("layout"),
-    border: $("border"),
-    orientation: $("orientation"),
-    scaling: $("scaling"),
+    layoutRow: $("layout-row"),
+    orientationRow: $("orientation-row"),
     printBtn: $("print-btn"),
-    queue: $("queue-list"),
-    previewCard: $("preview-card"),
-    previewEmpty: $("preview-empty"),
-    previewList: $("preview-list"),
+    fileTabs: $("file-tabs"),
+    zoomBtn: $("zoom-btn"),
+    banners: $("banners"),
+    stage: $("stage"),
+    sheet: $("sheet"),
+    sheetImg: $("sheet-img"),
+    stageStatus: $("stage-status"),
+    stageProgress: $("stage-progress"),
+    stageDrop: $("stage-drop"),
+    pager: $("pager"),
+    sheetCaption: $("sheet-caption"),
+    rotateNote: $("rotate-note"),
+    pageInput: $("page-input"),
+    pageTotal: $("page-total"),
+    firstBtn: $("first-btn"),
+    prevBtn: $("prev-btn"),
+    nextBtn: $("next-btn"),
+    lastBtn: $("last-btn"),
+    actionIcon: $("action-icon"),
+    actionTitle: $("action-title"),
+    actionStatus: $("action-status"),
+    actionSummary: $("action-summary"),
     viewer: $("viewer"),
     viewerImg: $("viewer-img"),
     viewerCaption: $("viewer-caption"),
@@ -61,6 +96,7 @@
     printerName: $("printer-name"),
     printerState: $("printer-state"),
     note: $("printer-note"),
+    noteText: $("printer-note-text"),
     jobs: $("jobs"),
     jobsEmpty: $("jobs-empty"),
     overlay: $("auth-overlay"),
@@ -69,17 +105,24 @@
     authError: $("auth-error"),
   };
 
-  // 每一项是 { file, status, preview, pending, error, section, figures, urls }。
-  // preview 是服务器返回的预览信息，pending 是还没完成的预览请求，urls 是图片占用的 blob 地址
-  let queue = [];
+  // 选中的文件。每一项是 { file, preview, pending, error, view, index, cache, urls, jobId, tab }：
+  // preview 是服务器返回的预览信息，pending 是还没完成的上传，view 是现在显示的这一叠纸
+  // （实际出纸的每一张，或退回显示的原文档页面），index 是正在看的第几张，cache 是取回来的图片
+  let files = [];
+  let active = 0; // 预览里正在显示第几个文件
   let busy = false;
   let printerReady = false;
   let refreshing = false;
   let timer = null;
+  let layoutTimer = null;
   let wantsPrint = false; // 因为密码不对而中断的打印，输完密码接着打
   let viewerItem = null;
-  let viewerPage = 0;
-  const owners = new WeakMap(); // 缩略图 <img> -> 它所属的文件
+  let sheetRatio = A4[0] / A4[1];
+  let dragDepth = 0;
+  let touchX = 0;
+  let touchY = 0;
+  let swiped = false;
+  const myJobs = new Set(); // 这次在页面上提交的任务号，任务表里高亮
 
   // ------------------------------------------------------------------ 访问密码
 
@@ -89,6 +132,7 @@
   }
 
   function showAuth(message) {
+    if (els.viewer.open) els.viewer.close(); // 放大窗口是模态的，会挡在密码框前面
     els.authError.textContent = message || "";
     els.authError.hidden = !message;
     els.overlay.hidden = false;
@@ -106,6 +150,7 @@
   // 预览和打印走的是同一套处理，这种错再试一次结果也一样
   function requestError(status, data) {
     const err = new Error(data.error || `请求失败（HTTP ${status}）`);
+    err.status = status;
     err.server = status < 500 && Object.keys(data).length > 0;
     return err;
   }
@@ -120,15 +165,15 @@
     return data;
   }
 
-  function postForm(url, form, status, waiting) {
+  function postForm(url, form, report, waiting) {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open("POST", url);
       if (accessCode()) xhr.setRequestHeader("X-LanPrint-Code", accessCode());
       xhr.upload.onprogress = (event) => {
-        if (event.lengthComputable) setStatus(status, `上传 ${Math.round((event.loaded / event.total) * 100)}%`);
+        if (event.lengthComputable) report(`上传 ${Math.round((event.loaded / event.total) * 100)}%`);
       };
-      xhr.upload.onload = () => setStatus(status, waiting);
+      xhr.upload.onload = () => report(waiting);
       xhr.onload = () => {
         let data = {};
         try {
@@ -145,227 +190,6 @@
     });
   }
 
-  // ---------------------------------------------------------------------- 预览
-
-  function setStatus(el, text, kind) {
-    el.textContent = text;
-    el.className = `status${kind ? ` ${kind}` : ""}`;
-  }
-
-  // 选好文件就先上传并转换。预览和打印用的是服务器上同一份结果：点打印时只是把它交给打印机，
-  // 不用再上传、再转换一遍，所以预览里看到的就是打出来的样子
-  function addFiles(fileList) {
-    const files = Array.from(fileList);
-    if (!files.length || busy) return;
-    // 换了文件，旧文件的预览就没用了，让服务器删掉
-    for (const item of queue) {
-      if (item.preview) api(`/api/previews/${item.preview.id}`, { method: "DELETE" }).catch(() => {});
-      for (const url of item.urls) URL.revokeObjectURL(url);
-    }
-    if (els.viewer.open) els.viewer.close();
-    els.queue.replaceChildren();
-    els.previewList.replaceChildren();
-    els.previewEmpty.hidden = false;
-    queue = files.map((file) => {
-      const row = document.createElement("li");
-      const name = document.createElement("span");
-      name.className = "name";
-      name.textContent = file.name;
-      const status = document.createElement("span");
-      status.className = "status";
-      status.textContent = formatSize(file.size);
-      row.append(name, status);
-      els.queue.append(row);
-      return { file, status, preview: null, pending: null, error: null, section: null, figures: [], urls: new Set() };
-    });
-    for (const item of queue) startPreview(item);
-    updateButtons();
-  }
-
-  function startPreview(item) {
-    const form = new FormData();
-    form.append("file", item.file, item.file.name);
-    setStatus(item.status, formatSize(item.file.size));
-    item.error = null;
-    item.pending = postForm("/api/previews", form, item.status, "转换中…")
-      .then((preview) => {
-        item.preview = preview;
-        renderPreview(item);
-      })
-      .catch((err) => {
-        item.error = err;
-      })
-      .finally(() => {
-        item.pending = null;
-        showPreviewState(item);
-      });
-    return item.pending;
-  }
-
-  function showPreviewState(item) {
-    if (item.error) {
-      setStatus(item.status, item.error.auth ? "等输入密码后继续" : item.error.message, item.error.auth ? "" : "bad");
-    } else if (item.preview) {
-      setStatus(item.status, item.preview.pages ? `${item.preview.pages} 页` : "没有预览，可以直接打印");
-    }
-  }
-
-  function pageUrl(preview, page, large) {
-    return `/api/previews/${preview.id}/pages/${page}${large ? "?size=large" : ""}`;
-  }
-
-  function sheetUrl(preview, token, sheet, large) {
-    return `/api/previews/${preview.id}/sheets/${token}/${sheet}${large ? "?size=large" : ""}`;
-  }
-
-  function note(text, kind = "info") {
-    const paragraph = document.createElement("p");
-    paragraph.className = `preview-note ${kind}`;
-    paragraph.textContent = text;
-    return paragraph;
-  }
-
-  // 每张 1、2 页时页面顺序没有作用（2 页总是左右并排）；拼版时纸张方向由拼版决定
-  function updateOptionStates() {
-    const nUp = Number(els.nup.value);
-    els.layout.disabled = nUp < 4;
-    els.orientation.disabled = nUp > 1;
-    if (nUp < 4) els.layout.value = "lrtb";
-    if (nUp > 1) els.orientation.value = "portrait"; // 禁用时显示的值要和实际行为一致
-    els.layout.title = nUp < 4 ? "每张 4 页以上，页面顺序才有区别" : "";
-    els.orientation.title = nUp > 1 ? "拼版时纸张方向由拼版决定" : "";
-  }
-
-  function makeGrid(count) {
-    const grid = document.createElement("div");
-    grid.className = `preview-grid pages-${Math.min(count, 2)}`;
-    return grid;
-  }
-
-  function makeFigure(item, url, width, height, caption, index) {
-    const figure = document.createElement("figure");
-    figure.className = "preview-page";
-    const img = document.createElement("img");
-    img.alt = "";
-    img.decoding = "async";
-    if (width && height) img.style.aspectRatio = `${width} / ${height}`;
-    img.dataset.url = url;
-    owners.set(img, item);
-    pageObserver.observe(img);
-    const label = document.createElement("figcaption");
-    label.textContent = caption;
-    figure.append(img, label);
-    figure.addEventListener("click", () => openViewer(item, index));
-    return figure;
-  }
-
-  function clearFigures(item) {
-    for (const figure of item.figures) pageObserver.unobserve(figure.querySelector("img"));
-    for (const url of item.urls) URL.revokeObjectURL(url);
-    item.urls.clear();
-    item.figures = [];
-    if (viewerItem === item && els.viewer.open) els.viewer.close();
-  }
-
-  // 没生成“实际出纸”的预览时，显示原文档的每一页，并标出不会打印的页
-  function fillPages(item) {
-    const preview = item.preview;
-    const sizes = preview.page_sizes || Array.from({ length: preview.pages }, () => FALLBACK_RATIO);
-    clearFigures(item);
-    const grid = makeGrid(sizes.length);
-    item.figures = sizes.map(([width, height], index) =>
-      makeFigure(item, pageUrl(preview, index + 1, false), width, height, `第 ${index + 1} 页`, index));
-    grid.append(...item.figures);
-    item.host.replaceChildren(grid);
-    item.view = { mode: "pages" };
-    item.hint.hidden = true;
-    refreshSelection();
-  }
-
-  // 显示按当前设置拼好的每一张纸
-  function fillSheets(item, layout) {
-    const preview = item.preview;
-    const sizes = layout.page_sizes || Array.from({ length: layout.sheets }, () => FALLBACK_RATIO);
-    clearFigures(item);
-    const grid = makeGrid(sizes.length);
-    item.figures = sizes.map(([width, height], index) => {
-      const pages = layout.groups[index] || [];
-      const caption = pages.length === 1
-        ? `第 ${index + 1} 张 · 第 ${pages[0]} 页`
-        : `第 ${index + 1} 张 · 第 ${pages.join("、")} 页`;
-      return makeFigure(item, sheetUrl(preview, layout.token, index + 1, false), width, height, caption, index);
-    });
-    grid.append(...item.figures);
-    item.host.replaceChildren(grid);
-    item.view = { mode: "sheets", token: layout.token, groups: layout.groups };
-    const sheets = layout.sheets;
-    item.summary.textContent = layout.printed_pages === layout.total_pages && sheets === layout.total_pages
-      ? `共 ${layout.total_pages} 页`
-      : `共 ${layout.total_pages} 页，将打印 ${layout.printed_pages} 页${sheets > 1 ? `，拼成 ${sheets} 张` : ""}`;
-    const nUp = Number(els.nup.value);
-    if (layout.rotated) {
-      item.hint.textContent = "这张纸上的内容是旋转的，出纸后要转纸阅读。";
-    } else if (nUp > 1) {
-      item.hint.textContent = "每张纸拼了多页，纸还是 A4。";
-    } else {
-      item.hint.textContent = "";
-    }
-    item.hint.hidden = !item.hint.textContent;
-  }
-
-  function renderPreview(item) {
-    const preview = item.preview;
-    const section = document.createElement("section");
-    section.className = "preview-doc";
-    item.section = section;
-
-    const head = document.createElement("div");
-    head.className = "preview-head";
-    const name = document.createElement("h3");
-    name.textContent = preview.title;
-    const summary = document.createElement("p");
-    summary.className = "preview-summary";
-    item.summary = summary;
-    head.append(name, summary);
-    section.append(head);
-    if (preview.blank_pages_removed) section.append(note(`已去掉末尾 ${preview.blank_pages_removed} 页空白页`));
-    if (preview.layout_warning) section.append(note(preview.layout_warning, "warning"));
-
-    item.host = document.createElement("div");
-    section.append(item.host);
-    item.hint = note("");
-    item.hint.hidden = true;
-    section.append(item.hint);
-    if (preview.pages) {
-      fillPages(item);
-    } else {
-      item.host.append(note("这个文件没有预览，确认无误后可以直接打印"));
-    }
-
-    els.previewList.append(section);
-    els.previewEmpty.hidden = true;
-    if (preview.pages) scheduleLayout(0);
-  }
-
-  function removePreview(item) {
-    if (item.section) item.section.remove();
-    item.section = null;
-    clearFigures(item);
-    item.view = null;
-    item.preview = null;
-    if (viewerItem === item && els.viewer.open) els.viewer.close();
-    els.previewEmpty.hidden = els.previewList.childElementCount > 0;
-  }
-
-  // 缩略图等到快滚进屏幕时再加载，几十页的文档不会一上来就全部下载
-  const pageObserver = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      if (!entry.isIntersecting) continue;
-      pageObserver.unobserve(entry.target);
-      loadThumbnail(entry.target);
-    }
-  }, { rootMargin: "600px 0px" });
-
   async function fetchPageImage(url) {
     const headers = {};
     if (accessCode()) headers["X-LanPrint-Code"] = accessCode();
@@ -378,23 +202,46 @@
     return URL.createObjectURL(await res.blob());
   }
 
-  function loadThumbnail(img) {
-    fetchPageImage(img.dataset.url)
-      .then((url) => {
-        owners.get(img).urls.add(url);
-        img.src = url;
-        img.alt = img.parentElement.querySelector("figcaption").textContent;
-      })
-      .catch((err) => {
-        if (!err.auth) img.alt = "加载失败";
-      });
+  // ------------------------------------------------------------------ 打印设置
+
+  // 分段控件是一组同名的单选框，选中的那个就是现在的值
+  const checked = (name) => document.querySelector(`input[name="${name}"]:checked`);
+
+  function settings() {
+    return {
+      page_ranges: checked("range-mode").value === "custom" ? els.ranges.value : "",
+      page_set: els.pageSet.value,
+      reverse: els.reverse.checked ? "1" : "",
+      number_up: checked("number-up").value,
+      layout: els.layout.value,
+      border: checked("border").value,
+      orientation: checked("orientation").value,
+      scaling: checked("scaling").value,
+    };
   }
 
-  // ------------------------------------------------------------ 哪些页会打印
-  // 规则和服务器上选页的规则（PrintSpec.selected_pages）一致：
-  // 页码从小到大，重复的和超出总页数的都不要；页码留空就是全部。
+  // 每张 2 页时总是左右并排，“页面顺序”没有区别；拼版时纸张方向由拼版决定。这两项用不上就收起来
+  function updateOptionStates() {
+    const nUp = Number(checked("number-up").value);
+    els.layoutRow.hidden = nUp < 4;
+    els.orientationRow.hidden = nUp > 1;
+    if (nUp < 4) els.layout.value = "lrtb";
+    if (nUp > 1) document.getElementById("orientation-portrait").checked = true; // 收起来的值要和实际行为一致
+  }
 
-  // 返回页码范围的数组；格式不对时返回 null，这时不做标记，提交时由服务器报错
+  function refreshRangesField() {
+    els.rangesRow.hidden = checked("range-mode").value !== "custom";
+  }
+
+  function onSettingsChange() {
+    updateOptionStates();
+    refreshRangesField();
+    renderBanners(activeItem()); // 页码写得对不对，输入的时候就指出来
+    clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(refreshLayout, 250);
+  }
+
+  // 返回页码范围的数组；格式不对时返回 null，提交时由服务器报错
   function parseRanges(text) {
     if (!text.trim()) return [];
     const ranges = [];
@@ -409,224 +256,685 @@
     return ranges;
   }
 
-  function planPages(ranges, total) {
+  // 和服务器上选页的规则（PrintSpec.selected_pages）一致：先按页码范围选，再按奇偶筛
+  function selectPages(ranges, total, pageSet) {
     const pages = new Set();
     if (!ranges.length) {
       for (let page = 1; page <= total; page++) pages.add(page);
-      return pages;
+    } else {
+      for (const [low, high] of ranges) {
+        for (let page = low; page <= Math.min(high, total); page++) pages.add(page);
+      }
     }
-    for (const [low, high] of ranges) {
-      for (let page = low; page <= Math.min(high, total); page++) pages.add(page);
-    }
-    return pages;
-  }
-
-  // 和服务器上一样：先按页码范围选，再按页面的奇偶筛（逆序不改变哪些页会打印）
-  function selectPages(ranges, total, pageSet) {
-    let pages = [...planPages(ranges, total)].sort((a, b) => a - b);
     if (pageSet !== "all") {
       const wanted = pageSet === "odd" ? 1 : 0;
-      pages = pages.filter((page) => page % 2 === wanted);
+      for (const page of [...pages]) {
+        if (page % 2 !== wanted) pages.delete(page);
+      }
     }
     return pages;
   }
 
-  function describe(pages, total, nUp) {
-    if (pages.length === 0) return "按现在的设置没有可打印的页，请检查页码";
-    const sheets = Math.ceil(pages.length / nUp);
-    const layout = nUp > 1 ? `，拼成 ${sheets} 张` : "";
-    if (pages.length === total) return `共 ${total} 页${layout}`;
-    return `将打印 ${pages.length} 页${layout}，变暗的页不打印`;
+  // ---------------------------------------------------------------- 选中的文件
+
+  function makeItem(file) {
+    return {
+      file, preview: null, pending: null, progress: "", error: null,
+      view: null, layoutError: null, layoutSeq: 0, layoutRequest: null, layoutPending: false,
+      index: 0, imgSeq: 0, cache: new Map(), urls: new Set(),
+      jobId: 0, job: null, printError: null, tab: null,
+    };
   }
 
-  // 改了页码、奇偶或每张页数之后，重新标出不打印的页（只在逐页预览时有用）
-  function refreshSelection() {
-    const ranges = parseRanges(els.ranges.value);
-    const nUp = Number(els.nup.value);
-    for (const item of queue) {
-      if (!item.preview || !item.preview.pages) continue;
-      if (!item.view || item.view.mode !== "pages") continue;
-      const total = item.preview.pages;
-      if (!ranges) {
-        item.summary.textContent = "页码格式不正确，示例：1-3,5";
-        item.figures.forEach((figure) => figure.classList.remove("skipped"));
-        continue;
+  const activeItem = () => files[active] || null;
+
+  function fileIcon(name, large) {
+    const [kind, text] = FILE_BADGES[name.split(".").pop().toLowerCase()] || [];
+    return `<span class="ftype${large ? " lg" : ""}${kind ? ` ${kind}` : ""}" aria-hidden="true">${text || DOC_GLYPH}</span>`;
+  }
+
+  // 选好文件就先上传并转换。预览和打印用的是服务器上同一份结果：点打印时只是把它交给打印机，
+  // 不用再上传、再转换一遍，所以预览里看到的就是打出来的样子
+  function addFiles(fileList) {
+    const chosen = Array.from(fileList);
+    if (!chosen.length || busy) return;
+    files.forEach(discard);
+    files = chosen.map(makeItem);
+    active = 0;
+    renderTabs();
+    draw();
+    for (const item of files) startPreview(item);
+    updateActionbar();
+  }
+
+  function startPreview(item) {
+    const form = new FormData();
+    form.append("file", item.file, item.file.name);
+    const report = (text) => {
+      item.progress = text;
+      refreshItem(item);
+    };
+    item.error = null;
+    item.printError = null;
+    item.preview = null;
+    report("正在上传…");
+    item.pending = postForm("/api/previews", form, report, "转换中…")
+      .then((preview) => {
+        item.preview = preview;
+        if (preview.pages) requestLayout(item);
+      })
+      .catch((err) => {
+        item.error = err;
+      })
+      .finally(() => {
+        item.pending = null;
+        item.progress = "";
+        refreshItem(item);
+      });
+  }
+
+  // 换了文件、打印完成时都让服务器把预览用的文件删掉
+  function discard(item) {
+    if (item.preview && !item.jobId) api(`/api/previews/${item.preview.id}`, { method: "DELETE" }).catch(() => {});
+    forgetImages(item, "\u0000");
+  }
+
+  function removeFile(index) {
+    if (busy) return;
+    const [item] = files.splice(index, 1);
+    discard(item);
+    active = Math.max(0, Math.min(active, files.length - 1));
+    renderTabs();
+    draw();
+    updateActionbar();
+  }
+
+  function refreshItem(item) {
+    updateTab(item);
+    updateActionbar();
+    if (item === activeItem()) draw();
+  }
+
+  function renderTabs() {
+    const tabs = files.map((item, index) => {
+      const tab = document.createElement("div");
+      tab.className = "file-tab";
+      tab.setAttribute("role", "tab");
+      const main = document.createElement("button");
+      main.type = "button";
+      main.className = "tab-main";
+      main.title = item.file.name;
+      main.innerHTML = fileIcon(item.file.name);
+      const name = document.createElement("span");
+      name.className = "tab-name";
+      name.textContent = item.file.name;
+      const state = document.createElement("span");
+      state.className = "tab-state";
+      main.append(name, state);
+      main.addEventListener("click", () => setActive(index));
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "tab-remove";
+      remove.title = "从列表里移除";
+      remove.innerHTML = ICON.x;
+      remove.addEventListener("click", () => removeFile(index));
+      tab.append(main, remove);
+      item.tab = tab;
+      return tab;
+    });
+    els.fileTabs.replaceChildren(...tabs);
+    files.forEach(updateTab);
+    setActive(active);
+    updateTabsOverflow();
+  }
+
+  function updateTabsOverflow() {
+    const box = els.fileTabs;
+    const start = box.scrollLeft <= 1;
+    const end = box.scrollLeft + box.clientWidth >= box.scrollWidth - 1;
+    box.classList.toggle("overflow", !(start && end));
+    box.classList.toggle("at-start", start);
+    box.classList.toggle("at-end", end);
+  }
+
+  // 标签上的小状态：转换中转圈，有问题标红，提交了打勾，平时显示页数
+  function updateTab(item) {
+    if (!item.tab) return;
+    let key = "";
+    let kind = "";
+    let content = item.preview && item.preview.pages ? `${item.preview.pages} 页` : "";
+    if (item.jobId) {
+      key = "job";
+      kind = "ok";
+      content = ICON.check;
+    } else if (item.printError || item.error || item.layoutError) {
+      key = "bad";
+      kind = item.error && item.error.auth ? "" : "bad";
+      content = ICON.alert;
+    } else if (item.pending) {
+      key = "busy";
+      content = '<span class="spinner"></span>';
+    }
+    const state = item.tab.querySelector(".tab-state");
+    if (state.dataset.key !== key) {
+      state.dataset.key = key;
+      state.innerHTML = content;
+    }
+    state.className = `tab-state ${kind}`;
+    item.tab.querySelector(".tab-remove").disabled = busy;
+  }
+
+  function setActive(index) {
+    active = index;
+    files.forEach((item, position) => {
+      item.tab.classList.toggle("active", position === index);
+      item.tab.setAttribute("aria-selected", position === index);
+    });
+    // 标签太多时把它滚到看得见的地方
+    const box = els.fileTabs;
+    const tab = files[index] && files[index].tab;
+    if (tab) {
+      if (tab.offsetLeft < box.scrollLeft) box.scrollLeft = tab.offsetLeft;
+      else if (tab.offsetLeft + tab.offsetWidth > box.scrollLeft + box.clientWidth) {
+        box.scrollLeft = tab.offsetLeft + tab.offsetWidth - box.clientWidth;
       }
-      const pages = selectPages(ranges, total, els.pageSet.value);
-      item.summary.textContent = describe(pages, total, nUp);
-      const chosen = new Set(pages);
-      item.figures.forEach((figure, index) => {
-        figure.classList.toggle("skipped", !chosen.has(index + 1));
+    }
+    draw();
+    updateActionbar();
+  }
+
+  // ---------------------------------------------------------------------- 预览
+
+  function stageMode(mode) {
+    els.dropzone.hidden = mode !== "empty";
+    els.sheet.hidden = mode !== "sheet";
+    els.stageStatus.hidden = mode !== "status";
+    els.pager.hidden = mode !== "sheet";
+  }
+
+  function showStatus(kind, title, text, actionLabel, action) {
+    stageMode("status");
+    // 说明文字单独更新（上传进度一直在变），其余部分没变就不重画，免得转圈的一直重新开始
+    const signature = `${kind}|${title}|${actionLabel}`;
+    if (els.stageStatus.dataset.signature === signature) {
+      els.stageStatus.querySelector(".status-text").textContent = text || "";
+      return;
+    }
+    els.stageStatus.dataset.signature = signature;
+    const icons = { ok: ICON.check, bad: ICON.alert, info: ICON.info };
+    const icon = document.createElement("span");
+    icon.className = `status-icon ${kind}`;
+    icon.innerHTML = kind === "loading" ? '<span class="spinner lg"></span>' : icons[kind] || ICON.file;
+    const heading = document.createElement("p");
+    heading.className = "status-title";
+    heading.textContent = title;
+    const detail = document.createElement("p");
+    detail.className = "status-text";
+    detail.textContent = text || "";
+    els.stageStatus.replaceChildren(icon, heading, detail);
+    if (actionLabel) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "btn btn-secondary";
+      button.textContent = actionLabel;
+      button.addEventListener("click", action);
+      els.stageStatus.append(button);
+    }
+  }
+
+  function renderBanners(item) {
+    const custom = checked("range-mode").value === "custom";
+    const syntaxError = custom && !parseRanges(els.ranges.value);
+    // 页码的问题直接写在输入框下面；没开“自定义”时的问题（少见）才显示在预览上方
+    const rangeError = custom && item && item.layoutError ? item.layoutError.message : "";
+    const fieldError = syntaxError ? "格式不正确，示例：1-3,5" : rangeError;
+    els.ranges.classList.toggle("invalid", Boolean(fieldError));
+    els.rangesError.hidden = !fieldError;
+    els.rangesError.textContent = fieldError;
+    const notes = [];
+    if (item) {
+      if (item.layoutError && !custom) notes.push(["error", ICON.alert, item.layoutError.message]);
+      if (item.view && item.view.notice) notes.push(["", ICON.info, item.view.notice]);
+      if (item.preview && item.preview.layout_warning) notes.push(["warning", ICON.alert, item.preview.layout_warning]);
+      if (item.preview && item.preview.blank_pages_removed) {
+        notes.push(["", ICON.info, `已去掉末尾 ${item.preview.blank_pages_removed} 页空白页`]);
+      }
+    }
+    const signature = JSON.stringify(notes);
+    if (els.banners.dataset.signature === signature) return;
+    els.banners.dataset.signature = signature;
+    els.banners.replaceChildren(...notes.map(([kind, icon, text]) => {
+      const note = document.createElement("p");
+      note.className = `banner ${kind}`;
+      note.innerHTML = icon;
+      note.append(text);
+      return note;
+    }));
+  }
+
+  function draw() {
+    const item = activeItem();
+    renderBanners(item);
+    els.zoomBtn.hidden = !item || !item.view || item.jobId || item.printError;
+    els.replaceBtn.hidden = !item;
+    els.stageProgress.hidden = !(item && item.layoutPending && item.view);
+    if (!item) return stageMode("empty");
+    if (item.jobId) return showStatus("ok", "已提交打印", jobLine(item));
+    if (item.printError) return showStatus("bad", "没有提交成功", item.printError.message, "重试", () => retryPrint(item));
+    if (!item.preview) {
+      if (item.error) {
+        return showStatus("bad", item.error.auth ? "需要访问密码" : "这个文件没法打印", item.error.message);
+      }
+      return showStatus("loading", item.progress || "正在上传…");
+    }
+    if (!item.preview.pages) {
+      return showStatus("info", "这个文件没有预览", "文本和 PostScript 文件在出纸时才排版，确认无误后可以直接打印");
+    }
+    if (!item.view) {
+      if (item.layoutError) return showStatus("bad", item.layoutError.message, "请检查页码范围和奇偶页面的设置");
+      return drawPlaceholder();
+    }
+    drawSheet(item, 0);
+  }
+
+  function drawPlaceholder() {
+    fitSheet(A4[0] / A4[1]);
+    stageMode("sheet");
+    els.sheet.classList.add("loading");
+    els.sheet.classList.remove("skipped");
+    els.sheetImg.className = "";
+    els.sheetCaption.textContent = "正在生成预览…";
+    els.pageInput.value = "1";
+    els.pageTotal.textContent = "/ 1";
+    setPagerEnabled(false);
+    els.rotateNote.hidden = true;
+  }
+
+  // 画布上一次只放一张纸，翻页时换图
+  function drawSheet(item, direction) {
+    const view = item.view;
+    const [width, height] = view.page_sizes[item.index] || A4;
+    fitSheet(width / height);
+    stageMode("sheet");
+    els.sheet.classList.toggle("skipped", Boolean(view.skipped && !view.skipped.has(item.index + 1)));
+    updatePager(item);
+
+    const seq = (item.imgSeq += 1);
+    const large = needsLarge();
+    const key = imageKey(item, item.index + 1, large);
+    els.sheet.classList.remove("loading");
+    // 这一张已经摆在画布上了（比如只是份数变了）就不用再取
+    if (els.sheetImg.dataset.key === key) return;
+    els.sheet.classList.add("loading");
+    els.sheetImg.className = "";
+    delete els.sheetImg.dataset.key;
+    loadImage(item, item.index + 1, large)
+      .then((url) => {
+        if (seq !== item.imgSeq) return; // 已经翻到别的页
+        els.sheetImg.src = url;
+        els.sheetImg.alt = els.sheetCaption.textContent;
+        els.sheetImg.dataset.key = key;
+        els.sheetImg.className = direction > 0 ? "ready from-right" : direction < 0 ? "ready from-left" : "ready";
+        els.sheet.classList.remove("loading");
+      })
+      .catch((err) => {
+        if (seq !== item.imgSeq || err.auth) return;
+        showStatus("bad", "这一张显示不出来", err.message, "重试", () => draw());
+      });
+    // 旁边的一张先取回来，翻页时就不用等
+    for (const number of [item.index, item.index + 2]) {
+      if (number >= 1 && number <= view.sheets) loadImage(item, number, large).catch(() => {});
+    }
+  }
+
+  const imageKey = (item, number, large) => `${item.view.token || ""}/${number}${large ? "/l" : ""}`;
+
+  // 纸按画布的大小摆好，长宽比和出纸的一致
+  function fitSheet(ratio) {
+    sheetRatio = ratio;
+    const width = els.stage.clientWidth - SHEET_GAP * 2;
+    const height = els.stage.clientHeight - SHEET_GAP * 2;
+    const sheetWidth = Math.max(120, Math.min(width, height * ratio));
+    els.sheet.style.width = `${Math.round(sheetWidth)}px`;
+    els.sheet.style.height = `${Math.round(sheetWidth / ratio)}px`;
+  }
+
+  // 屏幕上显示的宽度超过了普通预览图的宽度（高分屏上常见）时取大图
+  const needsLarge = () => els.sheet.clientWidth * (window.devicePixelRatio || 1) > THUMB_WIDTH;
+
+  function updatePager(item) {
+    const view = item.view;
+    const last = view.sheets - 1;
+    els.pageInput.value = item.index + 1;
+    els.pageTotal.textContent = `/ ${view.sheets}`;
+    els.firstBtn.disabled = els.prevBtn.disabled = item.index <= 0;
+    els.nextBtn.disabled = els.lastBtn.disabled = item.index >= last;
+    els.sheetCaption.textContent = sheetCaption(item);
+    els.rotateNote.hidden = !view.rotated[item.index];
+  }
+
+  function setPagerEnabled(enabled) {
+    for (const control of [els.firstBtn, els.prevBtn, els.nextBtn, els.lastBtn, els.pageInput]) control.disabled = !enabled;
+  }
+
+  function sheetCaption(item) {
+    const view = item.view;
+    const number = item.index + 1;
+    if (view.mode !== "sheets") {
+      const skipped = view.skipped && !view.skipped.has(number);
+      return `第 ${number} 页，共 ${view.sheets} 页${skipped ? "（不打印）" : ""}`;
+    }
+    const pages = view.groups[item.index] || [];
+    return `第 ${number} 张，共 ${view.sheets} 张 · 第 ${pages.join("、")} 页`;
+  }
+
+  function goTo(index) {
+    const item = activeItem();
+    if (!item || !item.view || item.view.mode === "none") return;
+    if (!Number.isFinite(index)) return updatePager(item);
+    const target = Math.max(0, Math.min(index, item.view.sheets - 1));
+    if (target === item.index) return updatePager(item);
+    const direction = target > item.index ? 1 : -1;
+    item.index = target;
+    drawSheet(item, direction);
+  }
+
+  const step = (delta) => {
+    const item = activeItem();
+    if (item) goTo(item.index + delta);
+  };
+
+  // 取回来的图片按“版式编号/第几张”记在文件上，翻回来看过的一张时马上能显示
+  function loadImage(item, number, large) {
+    const key = imageKey(item, number, large);
+    let entry = item.cache.get(key);
+    if (!entry) {
+      const query = large ? "?size=large" : "";
+      const url = item.view.mode === "sheets"
+        ? `/api/previews/${item.preview.id}/sheets/${item.view.token}/${number}${query}`
+        : `/api/previews/${item.preview.id}/pages/${number}${query}`;
+      entry = fetchPageImage(url).then((blobUrl) => {
+        item.urls.add(blobUrl);
+        return blobUrl;
+      });
+      item.cache.set(key, entry);
+      entry.catch(() => { // 没取到的下次再试
+        if (item.cache.get(key) === entry) item.cache.delete(key);
       });
     }
+    return entry;
+  }
+
+  // 版式换了，旧版式的图片就没用了；keep 为空串时全部丢掉
+  function forgetImages(item, token) {
+    for (const [key, entry] of item.cache) {
+      if (key.startsWith(`${token}/`)) continue;
+      item.cache.delete(key);
+      entry.then((url) => {
+        item.urls.delete(url);
+        URL.revokeObjectURL(url);
+      }, () => {});
+    }
+    if (viewerItem === item && els.viewer.open) els.viewer.close();
+  }
+
+  function pagesView(item, notice) {
+    // 生成不了“实际出纸”的预览时用：显示原文档的每一页，并标出不会打印的页
+    const values = settings();
+    const pages = item.preview.pages;
+    const selected = selectPages(parseRanges(values.page_ranges) || [], pages, values.page_set);
+    return {
+      mode: "pages", token: "", notice, sheets: pages, groups: Array.from({ length: pages }, (_, i) => [i + 1]),
+      page_sizes: item.preview.page_sizes || Array.from({ length: pages }, () => A4),
+      printed_pages: selected.size, total_pages: pages,
+      rotated: Array.from({ length: pages }, () => false), skipped: selected,
+    };
+  }
+
+  // 换成新的预览时，还停在用户正在看的那一页所在的纸上
+  function setView(item, view) {
+    const old = item.view;
+    const keep = old && old.groups[old.index] && old.groups[old.index][0];
+    forgetImages(item, view.token || "");
+    item.view = view;
+    const index = keep ? view.groups.findIndex((pages) => pages.includes(keep)) : -1;
+    item.index = index >= 0 ? index : Math.max(0, Math.min(item.index, view.sheets - 1));
   }
 
   // -------------------------------------------------- 按设置生成“实际出纸”的预览
 
-  let layoutTimer = null;
+  // 现在的设置拼成查询串；页码格式不对时返回 null
+  function layoutParams() {
+    const values = settings();
+    if (!parseRanges(values.page_ranges)) return null;
+    return new URLSearchParams(values).toString();
+  }
 
-  function scheduleLayout(delay = 300) {
-    clearTimeout(layoutTimer);
-    layoutTimer = setTimeout(refreshLayout, delay);
+  function refreshLayout() {
+    for (const item of files) {
+      if (item.preview && item.preview.pages && !item.jobId) requestLayout(item);
+    }
   }
 
   // 每次设置变化都请服务器用 CUPS 的过滤器重新拼版，拿到每一张纸的样子
-  async function refreshLayout() {
-    for (const item of queue) {
-      if (!item.preview || !item.preview.pages || !item.section) continue;
-      const params = new URLSearchParams({
-        page_ranges: els.ranges.value,
-        page_set: els.pageSet.value,
-        reverse: els.reverse.checked ? "1" : "",
-        number_up: els.nup.value,
-        layout: els.layout.value,
-        border: els.border.value,
-        orientation: els.orientation.value,
-        scaling: els.scaling.value,
-      });
-      // 连续改设置时，只认最后一次请求的结果，避免旧的覆盖新的
-      const seq = (item.layoutSeq = (item.layoutSeq || 0) + 1);
+  async function requestLayout(item) {
+    const params = layoutParams();
+    const seq = (item.layoutSeq += 1);
+    item.layoutPending = true;
+    item.layoutError = null;
+    if (item.view) item.view.notice = "";
+    refreshItem(item);
+    item.layoutRequest = (async () => {
+      if (!params) {
+        item.layoutError = new Error("页码格式不正确，示例：1-3,5"); // 不用等服务器说
+        return;
+      }
       try {
         const layout = await api(`/api/previews/${item.preview.id}/layout?${params}`);
-        if (seq !== item.layoutSeq || !item.section) continue;
-        fillSheets(item, layout);
+        if (seq !== item.layoutSeq) return; // 连续改设置时只认最后一次的结果
+        setView(item, Object.assign({ mode: "sheets" }, layout));
       } catch (err) {
-        if (err.auth || seq !== item.layoutSeq || !item.section) continue;
-        // 生成不了“实际出纸”的预览时，退回显示原页面并标出不打印的页
-        fillPages(item);
-        item.summary.textContent = err.message;
+        if (seq !== item.layoutSeq || err.auth) return;
+        if (err.status === 400) {
+          // 服务器认定现在的设置不对（比如页码里没有可打印的页）：上一次的预览先留着，提交时由它报错
+          item.layoutError = err;
+        } else {
+          setView(item, pagesView(item, err.message));
+        }
       }
+    })();
+    await item.layoutRequest;
+    if (seq === item.layoutSeq) {
+      item.layoutPending = false;
+      refreshItem(item);
     }
   }
 
   // ------------------------------------------------------------------ 提交打印
 
-  // 提交成功后，把“排版可能有出入”这类提醒单独放一行，别混在任务号里
-  function setSubmitted(status, headline, warning) {
-    status.className = `status ok${warning ? " with-warning" : ""}`;
-    status.replaceChildren(document.createTextNode(headline));
-    if (warning) {
-      const line = document.createElement("span");
-      line.className = "warning";
-      line.textContent = warning;
-      status.append(document.createElement("br"), line);
-    }
-  }
+  // 能提交的：还在上传的也算，提交时会等它；提交过的、服务器说过不行的、按现在的设置没得打的都不算
+  const canPrint = (item) => Boolean(item) && !item.jobId && !item.error && !item.printError && !item.layoutError;
 
   function printForm(fields) {
     const form = new FormData();
     form.append("copies", els.copies.value);
-    form.append("page_ranges", els.ranges.value);
-    form.append("page_set", els.pageSet.value);
-    if (els.reverse.checked) form.append("reverse", "1");
-    form.append("number_up", els.nup.value);
-    form.append("layout", els.layout.value);
-    form.append("border", els.border.value);
-    form.append("orientation", els.orientation.value);
-    form.append("scaling", els.scaling.value);
+    for (const [name, value] of Object.entries(settings())) {
+      if (value !== "") form.append(name, value);
+    }
     for (const [name, value] of Object.entries(fields)) form.append(name, value);
     return form;
   }
 
   // 预览没做成时走这里，按以前的办法直接上传打印。服务器已经明确说过不行的文件
-  // （格式不支持、转换失败……）不再试：打印和预览是同一套处理，结果一样
+  // （格式不支持、转换失败……）到不了这里：打印和预览是同一套处理，结果一样
   async function printDirectly(item) {
-    if (item.error && item.error.server) throw item.error;
     const form = printForm({});
     form.append("file", item.file, item.file.name);
-    return postForm("/api/print", form, item.status, "转换中…");
+    return postForm("/api/print", form, () => {}, "转换中…");
   }
 
   async function printAll() {
-    if (busy || !queue.length) return;
+    if (busy) return;
+    const targets = files.filter(canPrint);
+    if (!targets.length) return;
     busy = true;
-    updateButtons();
-    let stoppedAt = -1;
-    for (let i = 0; i < queue.length; i++) {
-      const item = queue[i];
+    files.forEach(refreshItem);
+    let interrupted = false;
+    for (const item of targets) {
       try {
-        if (item.pending) {
-          setStatus(item.status, "等转换完成…");
-          await item.pending;
-        }
-        if (item.error && item.error.auth) throw item.error;
+        if (item.pending) await item.pending; // 等文件传完、按现在的设置算完页，再提交
+        if (item.layoutRequest) await item.layoutRequest;
+        if (item.error) throw item.error;
+        if (item.layoutError) throw item.layoutError;
         const result = item.preview
           ? await api("/api/print", { method: "POST", body: printForm({ preview_id: item.preview.id }) })
           : await printDirectly(item);
-        const trimmed = result.blank_pages_removed ? `（已去掉末尾 ${result.blank_pages_removed} 页空白页）` : "";
-        setSubmitted(item.status, `已提交 · 任务 #${result.job_id}${trimmed}`, result.layout_warning);
-        removePreview(item);
+        item.jobId = result.job_id;
+        myJobs.add(result.job_id);
+        forgetImages(item, "\u0000"); // 服务器那边已经把文件删了
       } catch (err) {
         // 密码不对：输完密码后从这个文件起继续
         if (err.auth) {
-          stoppedAt = i;
+          interrupted = true;
           break;
         }
-        setStatus(item.status, err.message, "bad");
+        item.printError = err;
       }
     }
     busy = false;
-    wantsPrint = stoppedAt >= 0;
-    queue = stoppedAt < 0 ? [] : queue.slice(stoppedAt);
-    updateButtons();
+    wantsPrint = interrupted;
+    files.forEach(refreshItem);
     refresh();
+  }
+
+  // 提交失败后再试一次；服务器上已经没有这份文件了（比如放得太久）就重新上传
+  function retryPrint(item) {
+    const gone = Boolean(item.preview) && item.printError && item.printError.status === 404;
+    item.printError = null;
+    if (gone) startPreview(item);
+    else printAll();
   }
 
   // 输完密码后，把因为密码不对而没做成的预览重新做一遍；刚才要是点了打印，接着打
   function resume() {
-    for (const item of queue) {
+    for (const item of files) {
       if (!item.preview && item.error && item.error.auth) startPreview(item);
+      else if (item.preview && item.preview.pages && !item.view && !item.jobId) requestLayout(item);
     }
+    draw();
     if (!wantsPrint) return;
     wantsPrint = false;
     printAll();
   }
 
-  function updateButtons() {
-    els.printBtn.disabled = busy || !queue.length || !printerReady;
-    els.printBtn.textContent = busy ? "正在提交…" : `打印${queue.length > 1 ? ` ${queue.length} 个文件` : ""}`;
+  // ------------------------------------------------------------------ 操作栏
+
+  function jobLine(item) {
+    return `任务 #${item.jobId}${item.job ? ` · ${item.job.state_label}` : ""}`;
+  }
+
+  // 这个文件现在怎么样了：{ status: 一句话, kind: 颜色 }
+  function describe(item) {
+    if (item.jobId) {
+      const badge = item.job ? item.job.badge : "";
+      return { status: `已提交 · ${jobLine(item)}`, kind: ["ok", "run", "bad"].includes(badge) ? badge : "" };
+    }
+    if (item.printError) return { status: item.printError.message, kind: "bad" };
+    if (item.error) return { status: item.error.auth ? "等输入密码后继续" : item.error.message, kind: item.error.auth ? "" : "bad" };
+    if (item.pending) return { status: item.progress, kind: "" };
+    if (item.layoutError) return { status: item.layoutError.message, kind: "bad" };
+    if (item.view && item.view.mode !== "none") {
+      const view = item.view;
+      const pages = view.printed_pages === view.total_pages
+        ? `共 ${view.total_pages} 页`
+        : `共 ${view.total_pages} 页，打印 ${view.printed_pages} 页`;
+      const nUp = Number(settings().number_up);
+      const sheets = view.mode === "sheets" && nUp > 1 ? `，拼成 ${view.sheets} 张` : "";
+      return { status: `${pages}${sheets} · ${formatSize(item.file.size)}`, kind: "" };
+    }
+    if (item.preview) return { status: item.preview.pages ? "正在生成预览…" : "没有预览，可以直接打印", kind: "" };
+    return { status: "", kind: "" };
+  }
+
+  function describeGroup() {
+    const count = (predicate) => files.filter(predicate).length;
+    const ready = count(canPrint);
+    const working = count((item) => item.pending
+      || (!item.view && !item.layoutError && item.preview && item.preview.pages && !item.jobId));
+    const problems = count((item) => item.error || item.printError || item.layoutError);
+    const done = count((item) => item.jobId);
+    const parts = [];
+    if (ready) parts.push(`${ready} 个可以打印`);
+    if (working) parts.push(`${working} 个还在处理`);
+    if (problems) parts.push(`${problems} 个有问题，不会提交`);
+    if (done) parts.push(`${done} 个已提交`);
+    const kind = problems ? "bad" : done && done === files.length ? "ok" : "";
+    return { status: parts.join("，"), kind };
+  }
+
+  // 一共出几张纸。有文件的张数还不知道（没预览、还在算）时就不显示，免得误导
+  function sheetsSummary() {
+    const printable = files.filter(canPrint);
+    if (!printable.length) return "";
+    const copies = Number(els.copies.value) || 1;
+    const known = printable.every((item) => item.view && item.view.mode !== "none" && !item.pending && !item.layoutPending);
+    if (!known) return "";
+    const total = printable.reduce((sum, item) => sum + item.view.sheets, 0);
+    return total ? `共 ${total} 张${copies > 1 ? ` × ${copies} 份` : ""}` : "";
+  }
+
+  function updateActionbar() {
+    const item = activeItem();
+    const printable = files.filter(canPrint);
+    let title = "还没有选择文件";
+    let muted = true;
+    let icon = ICON.file;
+    let description = { status: "把文件拖到预览区，或点击那里选择文件", kind: "" };
+    if (item) {
+      muted = false;
+      if (files.length === 1) {
+        icon = fileIcon(item.file.name, true);
+        title = item.file.name;
+        description = describe(item);
+      } else {
+        icon = ICON.files;
+        title = `${files.length} 个文件`;
+        description = describeGroup();
+      }
+    }
+    els.actionIcon.innerHTML = icon;
+    els.actionTitle.textContent = title;
+    els.actionTitle.classList.toggle("muted", muted);
+    els.actionStatus.textContent = description.status;
+    els.actionStatus.className = `action-status ${description.kind}`;
+    els.actionSummary.textContent = sheetsSummary();
+    els.printBtn.disabled = busy || !printable.length || !printerReady;
+    els.printBtn.textContent = busy ? "正在提交…" : printable.length > 1 ? `打印 ${printable.length} 个文件` : "打印";
   }
 
   // -------------------------------------------------------------------- 放大看
 
-  function openViewer(item, index) {
+  function openViewer() {
+    const item = activeItem();
+    if (!item || !item.view || item.jobId || item.printError) return;
     viewerItem = item;
-    showViewerPage(index);
+    showViewerPage();
     els.viewer.showModal();
   }
 
-  function viewerCaption(item, index) {
-    if (item.view.mode === "sheets") {
-      const pages = item.view.groups[index] || [];
-      const which = pages.length ? ` · 第 ${pages.join("、")} 页` : "";
-      return `第 ${index + 1} 张${which} / 共 ${item.figures.length} 张`;
-    }
-    const skipped = item.figures[index].classList.contains("skipped");
-    return `第 ${index + 1} 页 / 共 ${item.figures.length} 页${skipped ? "（这一页不会打印）" : ""}`;
-  }
-
-  function showViewerPage(index) {
+  function showViewerPage() {
     const item = viewerItem;
-    const figure = item.figures[index];
-    const thumbnail = figure.querySelector("img");
-    viewerPage = index;
-    // 先用缩略图顶着，更清楚的大图到了再换上
-    if (thumbnail.src) els.viewerImg.src = thumbnail.src;
-    else els.viewerImg.removeAttribute("src");
-    els.viewerImg.alt = "";
-    els.viewerCaption.textContent = viewerCaption(item, index);
+    const index = item.index;
     els.viewerPrev.disabled = index <= 0;
-    els.viewerNext.disabled = index >= item.figures.length - 1;
-
-    const request = item.view.mode === "sheets"
-      ? sheetUrl(item.preview, item.view.token, index + 1, true)
-      : pageUrl(item.preview, index + 1, true);
-    item.largeRequest = request;
-    fetchPageImage(request)
+    els.viewerNext.disabled = index >= item.view.sheets - 1;
+    els.viewerCaption.textContent = sheetCaption(item);
+    // 先用画布上的那张顶着，清楚的大图到了再换上
+    if (els.sheetImg.classList.contains("ready")) els.viewerImg.src = els.sheetImg.src;
+    else els.viewerImg.removeAttribute("src");
+    const request = (item.viewerRequest = `${item.view.token || ""}/${index + 1}`);
+    loadImage(item, index + 1, true)
       .then((url) => {
-        // 用户已经翻到别处或者关掉了，这张图就不用了
-        if (item.largeRequest !== request) return;
-        item.urls.add(url);
+        if (item.viewerRequest !== request) return; // 已经翻到别的那一张
         els.viewerImg.src = url;
       })
       .catch((err) => {
@@ -635,35 +943,30 @@
       });
   }
 
-  function stepViewer(offset) {
-    if (!viewerItem) return;
-    const index = viewerPage + offset;
-    if (index >= 0 && index < viewerItem.figures.length) showViewerPage(index);
-  }
-
   // -------------------------------------------------------------------- 状态
 
   function renderPrinter(printer) {
     els.printerName.textContent = printer.label;
     els.printerState.textContent = printer.state_label;
-    els.printerState.className = `badge ${printer.badge}`;
+    els.printerState.className = `pill ${printer.badge}`;
     printerReady = printer.accepting && printer.state !== 5;
 
     const hints = printer.reasons.map((reason) => PRINTER_REASON_HINTS[reason] || reason);
     if (!printer.accepting) hints.unshift("打印队列暂不接受新任务");
     if (printer.message) hints.push(printer.message);
     els.note.hidden = hints.length === 0;
-    els.note.textContent = hints.join("；");
-    updateButtons();
+    els.noteText.textContent = hints.join("；");
+    updateActionbar();
   }
 
   function renderJobs(jobs) {
     const rows = jobs.map((job) => {
       const tr = document.createElement("tr");
+      tr.classList.toggle("mine", myJobs.has(job.id));
 
       const state = document.createElement("td");
       const badge = document.createElement("span");
-      badge.className = `badge ${job.badge}`;
+      badge.className = `pill ${job.badge}`;
       badge.textContent = job.state_label;
       state.append(badge);
 
@@ -693,7 +996,7 @@
       if (ACTIVE_STATES.has(job.state)) {
         const button = document.createElement("button");
         button.type = "button";
-        button.className = "btn btn-link";
+        button.className = "btn btn-link btn-sm";
         button.textContent = "取消";
         button.addEventListener("click", async () => {
           button.disabled = true;
@@ -712,6 +1015,18 @@
     });
     els.jobs.replaceChildren(...rows);
     els.jobsEmpty.hidden = jobs.length > 0;
+
+    // 这次提交的任务：文件标签和操作栏跟着显示它的进度
+    let followed = false;
+    for (const item of files) {
+      if (!item.jobId) continue;
+      const job = jobs.find((entry) => entry.id === item.jobId);
+      if (job && (!item.job || job.state !== item.job.state)) {
+        item.job = job;
+        followed = true;
+      }
+    }
+    if (followed) files.forEach(refreshItem);
   }
 
   async function refresh() {
@@ -725,8 +1040,10 @@
     } catch (err) {
       if (!err.auth) {
         els.printerName.textContent = "连不上打印服务，正在重试…";
+        els.printerState.textContent = "未连接";
+        els.printerState.className = "pill";
         printerReady = false;
-        updateButtons();
+        updateActionbar();
       }
       schedule(5000);
     } finally {
@@ -759,48 +1076,141 @@
 
   // -------------------------------------------------------------------- 事件绑定
 
-  els.printBtn.addEventListener("click", printAll);
   updateOptionStates();
+  refreshRangesField();
+  draw();
+  updateActionbar();
+
+  els.printBtn.addEventListener("click", printAll);
+  els.replaceBtn.addEventListener("click", () => els.fileInput.click());
+  els.dropzone.addEventListener("click", () => els.fileInput.click());
+  els.zoomBtn.addEventListener("click", openViewer);
   els.fileInput.addEventListener("change", () => {
     addFiles(els.fileInput.files);
     els.fileInput.value = "";
   });
 
-  for (const event of ["dragenter", "dragover"]) {
-    els.dropzone.addEventListener(event, () => els.dropzone.classList.add("dragging"));
+  // 份数：加减按钮和直接输入都行，出了输入框就收回 1 到 99 之间
+  for (const button of document.querySelectorAll(".stepper button")) {
+    button.addEventListener("click", () => {
+      els.copies.value = Math.max(1, Math.min(99, (Number(els.copies.value) || 1) + Number(button.dataset.step)));
+      updateActionbar();
+    });
   }
-  for (const event of ["dragleave", "drop"]) {
-    els.dropzone.addEventListener(event, () => els.dropzone.classList.remove("dragging"));
-  }
-  els.dropzone.addEventListener("drop", (event) => addFiles(event.dataTransfer.files));
-  // 防止把文件拖到页面其它位置时，浏览器直接打开这个文件
-  for (const event of ["dragover", "drop"]) {
-    document.addEventListener(event, (event) => event.preventDefault());
-  }
+  els.copies.addEventListener("input", updateActionbar);
+  els.copies.addEventListener("blur", () => {
+    els.copies.value = Math.max(1, Math.min(99, Number(els.copies.value) || 1));
+    updateActionbar();
+  });
 
-  for (const event of ["input", "change"]) {
-    els.ranges.addEventListener(event, refreshSelection);
-    els.pageSet.addEventListener(event, refreshSelection);
-    els.nup.addEventListener(event, refreshSelection);
-    for (const el of [els.ranges, els.pageSet, els.reverse, els.nup, els.layout, els.border, els.orientation, els.scaling]) {
-      el.addEventListener(event, () => scheduleLayout());
+  els.ranges.addEventListener("input", onSettingsChange);
+  for (const control of document.querySelectorAll(".settings select, .switch input, .segmented input")) {
+    control.addEventListener("change", onSettingsChange);
+  }
+  $("range-custom").addEventListener("change", () => els.ranges.focus()); // 选了“自定义”就直接输入页码
+
+  // 翻页
+  els.firstBtn.addEventListener("click", () => goTo(0));
+  els.prevBtn.addEventListener("click", () => step(-1));
+  els.nextBtn.addEventListener("click", () => step(1));
+  els.lastBtn.addEventListener("click", () => {
+    const item = activeItem();
+    if (item) goTo(item.view.sheets - 1);
+  });
+  els.pageInput.addEventListener("change", () => goTo(parseInt(els.pageInput.value, 10) - 1));
+  els.pageInput.addEventListener("focus", () => els.pageInput.select());
+  document.addEventListener("keydown", (event) => {
+    if (els.viewer.open || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (event.target instanceof Element && event.target.closest("input, textarea, select, [contenteditable]")) return;
+    const item = activeItem();
+    if (!item || !item.view || item.view.mode === "none") return;
+    const pages = event.key === "PageUp" || event.key === "PageDown";
+    // PageUp、PageDown 本来是用来滚页面的，只在焦点就在预览区时才拿来翻页
+    if (pages && event.target !== els.stage) return;
+    if (event.key === "ArrowLeft" || event.key === "PageUp") step(-1);
+    else if (event.key === "ArrowRight" || event.key === "PageDown") step(1);
+    else if (event.key === "Home") goTo(0);
+    else if (event.key === "End") goTo(item.view.sheets - 1);
+    else return;
+    event.preventDefault();
+  });
+
+  // 手机上左右滑动翻页；滑过之后紧跟的那一下点击不算点开放大
+  els.stage.addEventListener("touchstart", (event) => {
+    touchX = event.changedTouches[0].clientX;
+    touchY = event.changedTouches[0].clientY;
+    swiped = false;
+  }, { passive: true });
+  els.stage.addEventListener("touchend", (event) => {
+    const dx = event.changedTouches[0].clientX - touchX;
+    const dy = event.changedTouches[0].clientY - touchY;
+    if (Math.abs(dx) > 48 && Math.abs(dx) > Math.abs(dy) * 1.5) {
+      swiped = true;
+      step(dx < 0 ? 1 : -1);
     }
-    els.nup.addEventListener(event, updateOptionStates);
-  }
+  }, { passive: true });
+  els.stage.addEventListener("click", (event) => {
+    if (swiped) {
+      swiped = false;
+      return;
+    }
+    if (!els.sheet.hidden && !els.sheet.classList.contains("skipped")) openViewer();
+  });
 
-  els.viewerPrev.addEventListener("click", () => stepViewer(-1));
-  els.viewerNext.addEventListener("click", () => stepViewer(1));
+  // 画布大小变了（拉窗口、转屏幕），纸跟着重新摆
+  new ResizeObserver(() => {
+    if (!els.sheet.hidden) fitSheet(sheetRatio);
+  }).observe(els.stage);
+  new ResizeObserver(updateTabsOverflow).observe(els.fileTabs);
+  els.fileTabs.addEventListener("scroll", updateTabsOverflow, { passive: true });
+
+  // 放大窗口：左右方向键翻页，Esc 由浏览器处理
+  els.viewerPrev.addEventListener("click", () => {
+    if (viewerItem) {
+      goTo(viewerItem.index - 1);
+      showViewerPage();
+    }
+  });
+  els.viewerNext.addEventListener("click", () => {
+    if (viewerItem) {
+      goTo(viewerItem.index + 1);
+      showViewerPage();
+    }
+  });
   els.viewerClose.addEventListener("click", () => els.viewer.close());
-  // 点图片以外的空白处关闭；左右方向键翻页，Esc 由浏览器处理
   els.viewer.addEventListener("click", (event) => {
-    if (event.target === els.viewer) els.viewer.close();
+    if (event.target === els.viewer) els.viewer.close(); // 点图片以外的空白处关闭
   });
   els.viewer.addEventListener("keydown", (event) => {
-    if (event.key === "ArrowLeft") stepViewer(-1);
-    if (event.key === "ArrowRight") stepViewer(1);
+    if (event.key === "ArrowLeft") els.viewerPrev.click();
+    if (event.key === "ArrowRight") els.viewerNext.click();
   });
   els.viewer.addEventListener("close", () => {
     viewerItem = null;
+  });
+
+  // 把文件拖到页面任何位置都行，同时防止浏览器直接打开这个文件
+  for (const name of ["dragenter", "dragover", "dragleave", "drop"]) {
+    document.addEventListener(name, (event) => event.preventDefault());
+  }
+  document.addEventListener("dragenter", (event) => {
+    if (!event.dataTransfer || !event.dataTransfer.types.includes("Files")) return;
+    dragDepth += 1;
+    document.body.classList.add("dragging");
+    els.stageDrop.hidden = files.length === 0;
+  });
+  const endDrag = () => {
+    dragDepth = 0;
+    document.body.classList.remove("dragging");
+    els.stageDrop.hidden = true;
+  };
+  document.addEventListener("dragleave", () => {
+    if (--dragDepth <= 0) endDrag();
+  });
+  document.addEventListener("dragend", endDrag);
+  document.addEventListener("drop", (event) => {
+    endDrag();
+    addFiles(event.dataTransfer.files);
   });
 
   els.authForm.addEventListener("submit", (event) => {

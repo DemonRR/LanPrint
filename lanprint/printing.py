@@ -894,13 +894,13 @@ def preview_layout(preview_id: str, params, cfg: Config) -> dict:
 
     sizes = pdf_page_sizes(sheets_pdf)
     groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
-    # 拼版或横向时内容可能被旋转，页面上要提示“出纸后转纸阅读”
+    # 拼版或横向时内容可能被旋转，页面按张提示“出纸后转纸阅读”（文档里横竖页混排时只有一部分要转）
     try:
         from pypdf import PdfReader
 
-        rotated = any(page.rotation % 180 for page in PdfReader(str(sheets_pdf)).pages)
+        rotated = [page.rotation % 180 != 0 for page in PdfReader(str(sheets_pdf)).pages]
     except Exception:
-        rotated = False
+        rotated = []
     return {
         "token": token,
         "sheets": len(groups),

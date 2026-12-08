@@ -476,7 +476,7 @@ def test_preview_layout_builds_sheets_and_reuses_them(tmp_path, no_trimming, fak
     assert layout["sheets"] == 3 and layout["groups"] == [[1, 2], [3, 4], [5, 6]]
     assert layout["printed_pages"] == 6 and layout["total_pages"] == 6
     assert len(layout["page_sizes"]) == 3
-    assert layout["rotated"] is False
+    assert layout["rotated"] == [False, False, False]  # 逐张标注内容有没有被旋转
     assert len(fake_sheets) == 1
     # 同样的设置再来一次，直接用生成好的，不再跑过滤器
     assert printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)["token"] == layout["token"]
