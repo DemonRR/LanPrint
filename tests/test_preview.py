@@ -435,3 +435,122 @@ def test_print_rejects_an_unknown_preview(tmp_path, client):
 
     assert res.status_code == 404 and "预览不存在" in res.get_json()["error"]
     assert submitted == []
+
+
+# ------------------------------------------------------------ 按设置生成的出纸预览
+
+
+@pytest.fixture
+def fake_sheets(monkeypatch):
+    """替身：不跑真的 pdftopdf，按每张几页生成同样张数的空白 PDF。"""
+    calls = []
+
+    def fake(source, spec, target, cfg):
+        calls.append(spec)
+        pypdf = pytest.importorskip("pypdf")
+        total = len(pypdf.PdfReader(str(source)).pages)
+        count = (total + spec.number_up - 1) // spec.number_up
+        writer = pypdf.PdfWriter()
+        for _ in range(count):
+            writer.add_blank_page(width=595, height=842)
+        with target.open("wb") as out:
+            writer.write(out)
+        return True
+
+    monkeypatch.setattr(printing, "_filter_sheets", fake)
+    return calls
+
+
+def test_preview_layout_builds_sheets_and_reuses_them(tmp_path, no_trimming, fake_sheets):
+    cfg, preview = make_preview(tmp_path, count=6)
+
+    layout = printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)
+
+    assert layout["sheets"] == 3 and layout["groups"] == [[1, 2], [3, 4], [5, 6]]
+    assert layout["printed_pages"] == 6 and layout["total_pages"] == 6
+    assert len(layout["page_sizes"]) == 3
+    assert len(fake_sheets) == 1
+    # 同样的设置再来一次，直接用生成好的，不再跑过滤器
+    assert printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)["token"] == layout["token"]
+    assert len(fake_sheets) == 1
+    # 改了设置就重新生成，编号也变了
+    other = printing.preview_layout(preview["id"], {"number_up": "2", "layout": "tblr"}, cfg)
+    assert other["token"] != layout["token"] and len(fake_sheets) == 2
+    # 旧的那份已经删掉
+    assert sorted(path.name for path in (cfg.spool_dir / "previews" / preview["id"]).glob("layout-*.pdf")) == [f"layout-{other['token']}.pdf"]
+
+
+def test_preview_layout_applies_selection_and_reverse(tmp_path, no_trimming, fake_sheets):
+    cfg, preview = make_preview(tmp_path, count=6)
+
+    layout = printing.preview_layout(
+        preview["id"], {"page_ranges": "2-5", "page_set": "odd", "reverse": "1", "number_up": "2"}, cfg)
+
+    # 2-5 的奇数页是 3、5，逆序后是 5、3，每张 2 页 → 一张
+    assert layout["groups"] == [[5, 3]] and layout["sheets"] == 1
+    assert fake_sheets[-1].number_up == 2 and fake_sheets[-1].reverse is True
+
+
+def test_preview_layout_uses_the_print_options(tmp_path, no_trimming, fake_sheets):
+    cfg, preview = make_preview(tmp_path, count=4)
+
+    printing.preview_layout(
+        preview["id"],
+        {"number_up": "4", "layout": "btlr", "border": "double", "orientation": "landscape", "scaling": "none"},
+        cfg,
+    )
+
+    spec = fake_sheets[-1]
+    assert (spec.number_up, spec.layout, spec.border, spec.orientation, spec.scaling) == (
+        4, "btlr", "double", "landscape", "none")
+
+
+def test_preview_layout_rejects_an_empty_selection(tmp_path, no_trimming, fake_sheets):
+    cfg, preview = make_preview(tmp_path, count=6)
+
+    with pytest.raises(PrintError) as exc:
+        printing.preview_layout(preview["id"], {"page_ranges": "9"}, cfg)
+    assert "没有可打印的页" in str(exc.value)
+    assert fake_sheets == []
+
+
+def test_preview_layout_reports_when_the_filter_is_unavailable(tmp_path, no_trimming, monkeypatch):
+    cfg, preview = make_preview(tmp_path, count=6)
+    monkeypatch.setattr(printing, "_filter_sheets", lambda *args: False)
+
+    with pytest.raises(PrintError) as exc:
+        printing.preview_layout(preview["id"], {}, cfg)
+    assert exc.value.status == 503
+
+
+def test_preview_sheet_renders_once(tmp_path, no_trimming, fake_sheets, fake_render):
+    cfg, preview = make_preview(tmp_path, count=4)
+    layout = printing.preview_layout(preview["id"], {"number_up": "2"}, cfg)
+
+    image = printing.preview_sheet(preview["id"], layout["token"], 1, cfg)
+
+    assert image.read_bytes() == b"png"
+    printing.preview_sheet(preview["id"], layout["token"], 1, cfg)
+    assert len(fake_render) == 1
+    assert fake_render[0][1] == 1
+    # 超出张数、编号不对都找不到
+    for bad in [(layout["token"], 3), ("0" * 12, 1), ("not-a-token", 1)]:
+        with pytest.raises(PrintError) as exc:
+            printing.preview_sheet(preview["id"], bad[0], bad[1], cfg)
+        assert exc.value.status == 404
+
+
+def test_layout_and_sheet_over_http(tmp_path, client, fake_sheets):
+    browser, headers, _, rendered = client
+    source = pdf_with_pages(tmp_path / "source.pdf", 6)
+    preview = upload(browser, source, headers=headers).get_json()
+
+    assert browser.get(f"/api/previews/{preview['id']}/layout").status_code == 401
+    res = browser.get(f"/api/previews/{preview['id']}/layout?number_up=2", headers=headers)
+    assert res.status_code == 200
+    layout = res.get_json()
+    assert layout["sheets"] == 3 and layout["groups"] == [[1, 2], [3, 4], [5, 6]]
+
+    image = browser.get(f"/api/previews/{preview['id']}/sheets/{layout['token']}/1", headers=headers)
+    assert image.status_code == 200 and image.mimetype == "image/png" and image.data == b"png"
+    assert browser.get(f"/api/previews/{preview['id']}/sheets/{layout['token']}/9", headers=headers).status_code == 404

@@ -213,11 +213,81 @@
     return `/api/previews/${preview.id}/pages/${page}${large ? "?size=large" : ""}`;
   }
 
+  function sheetUrl(preview, token, sheet, large) {
+    return `/api/previews/${preview.id}/sheets/${token}/${sheet}${large ? "?size=large" : ""}`;
+  }
+
   function note(text, kind = "info") {
     const paragraph = document.createElement("p");
     paragraph.className = `preview-note ${kind}`;
     paragraph.textContent = text;
     return paragraph;
+  }
+
+  function makeGrid(count) {
+    const grid = document.createElement("div");
+    grid.className = `preview-grid pages-${Math.min(count, 2)}`;
+    return grid;
+  }
+
+  function makeFigure(item, url, width, height, caption, index) {
+    const figure = document.createElement("figure");
+    figure.className = "preview-page";
+    const img = document.createElement("img");
+    img.alt = "";
+    img.decoding = "async";
+    if (width && height) img.style.aspectRatio = `${width} / ${height}`;
+    img.dataset.url = url;
+    owners.set(img, item);
+    pageObserver.observe(img);
+    const label = document.createElement("figcaption");
+    label.textContent = caption;
+    figure.append(img, label);
+    figure.addEventListener("click", () => openViewer(item, index));
+    return figure;
+  }
+
+  function clearFigures(item) {
+    for (const figure of item.figures) pageObserver.unobserve(figure.querySelector("img"));
+    for (const url of item.urls) URL.revokeObjectURL(url);
+    item.urls.clear();
+    item.figures = [];
+  }
+
+  // 没生成“实际出纸”的预览时，显示原文档的每一页，并标出不会打印的页
+  function fillPages(item) {
+    const preview = item.preview;
+    const sizes = preview.page_sizes || Array.from({ length: preview.pages }, () => FALLBACK_RATIO);
+    clearFigures(item);
+    const grid = makeGrid(sizes.length);
+    item.figures = sizes.map(([width, height], index) =>
+      makeFigure(item, pageUrl(preview, index + 1, false), width, height, `第 ${index + 1} 页`, index));
+    grid.append(...item.figures);
+    item.host.replaceChildren(grid);
+    item.view = { mode: "pages" };
+    refreshSelection();
+  }
+
+  // 显示按当前设置拼好的每一张纸
+  function fillSheets(item, layout) {
+    const preview = item.preview;
+    const sizes = layout.page_sizes || Array.from({ length: layout.sheets }, () => FALLBACK_RATIO);
+    clearFigures(item);
+    const grid = makeGrid(sizes.length);
+    item.figures = sizes.map(([width, height], index) => {
+      const pages = layout.groups[index] || [];
+      const caption = pages.length === 1
+        ? `第 ${index + 1} 张 · 第 ${pages[0]} 页`
+        : `第 ${index + 1} 张 · 第 ${pages.join("、")} 页`;
+      return makeFigure(item, sheetUrl(preview, layout.token, index + 1, false), width, height, caption, index);
+    });
+    grid.append(...item.figures);
+    item.host.replaceChildren(grid);
+    item.view = { mode: "sheets", token: layout.token, groups: layout.groups };
+    const sheets = layout.sheets;
+    item.summary.textContent = layout.printed_pages === layout.total_pages && sheets === layout.total_pages
+      ? `共 ${layout.total_pages} 页`
+      : `共 ${layout.total_pages} 页，将打印 ${layout.printed_pages} 页${sheets > 1 ? `，拼成 ${sheets} 张` : ""}`;
   }
 
   function renderPreview(item) {
@@ -238,44 +308,24 @@
     if (preview.blank_pages_removed) section.append(note(`已去掉末尾 ${preview.blank_pages_removed} 页空白页`));
     if (preview.layout_warning) section.append(note(preview.layout_warning, "warning"));
 
+    item.host = document.createElement("div");
+    section.append(item.host);
     if (preview.pages) {
-      // 页面的宽高先告诉浏览器，图片还没出来时占位就是对的，版面不会跳
-      const sizes = preview.page_sizes || Array.from({ length: preview.pages }, () => FALLBACK_RATIO);
-      const grid = document.createElement("div");
-      grid.className = `preview-grid pages-${Math.min(sizes.length, 2)}`;
-      sizes.forEach(([width, height], index) => {
-        const figure = document.createElement("figure");
-        figure.className = "preview-page";
-        const img = document.createElement("img");
-        img.alt = "";
-        img.decoding = "async";
-        img.style.aspectRatio = `${width} / ${height}`;
-        img.dataset.url = pageUrl(preview, index + 1, false);
-        owners.set(img, item);
-        pageObserver.observe(img);
-        const caption = document.createElement("figcaption");
-        caption.textContent = `第 ${index + 1} 页`;
-        figure.append(img, caption);
-        figure.addEventListener("click", () => openViewer(item, index + 1));
-        grid.append(figure);
-        item.figures.push(figure);
-      });
-      section.append(grid);
+      fillPages(item);
     } else {
-      section.append(note("这个文件没有预览，确认无误后可以直接打印"));
+      item.host.append(note("这个文件没有预览，确认无误后可以直接打印"));
     }
 
     els.previewList.append(section);
     els.previewCard.hidden = false;
-    refreshSelection();
+    if (preview.pages) scheduleLayout(0);
   }
 
   function removePreview(item) {
     if (item.section) item.section.remove();
     item.section = null;
-    item.figures = [];
-    for (const url of item.urls) URL.revokeObjectURL(url);
-    item.urls.clear();
+    clearFigures(item);
+    item.view = null;
     item.preview = null;
     if (viewerItem === item && els.viewer.open) els.viewer.close();
     els.previewCard.hidden = !els.previewList.childElementCount;
@@ -363,19 +413,60 @@
     return `将打印 ${pages.length} 页${layout}，变暗的页不打印`;
   }
 
-  // 改了页码、奇偶或每张页数之后，重新标出不打印的页
+  // 改了页码、奇偶或每张页数之后，重新标出不打印的页（只在逐页预览时有用）
   function refreshSelection() {
     const ranges = parseRanges(els.ranges.value);
     const nUp = Number(els.nup.value);
     for (const item of queue) {
       if (!item.preview || !item.preview.pages) continue;
+      if (!item.view || item.view.mode !== "pages") continue;
       const total = item.preview.pages;
-      const pages = ranges && selectPages(ranges, total, els.pageSet.value);
+      if (!ranges) {
+        item.summary.textContent = "页码格式不正确，示例：1-3,5";
+        item.figures.forEach((figure) => figure.classList.remove("skipped"));
+        continue;
+      }
+      const pages = selectPages(ranges, total, els.pageSet.value);
       item.summary.textContent = describe(pages, total, nUp);
-      const chosen = new Set(pages || []);
+      const chosen = new Set(pages);
       item.figures.forEach((figure, index) => {
-        figure.classList.toggle("skipped", pages !== null && !chosen.has(index + 1));
+        figure.classList.toggle("skipped", !chosen.has(index + 1));
       });
+    }
+  }
+
+  // -------------------------------------------------- 按设置生成“实际出纸”的预览
+
+  let layoutTimer = null;
+
+  function scheduleLayout(delay = 300) {
+    clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(refreshLayout, delay);
+  }
+
+  // 每次设置变化都请服务器用 CUPS 的过滤器重新拼版，拿到每一张纸的样子
+  async function refreshLayout() {
+    for (const item of queue) {
+      if (!item.preview || !item.preview.pages || !item.section) continue;
+      const params = new URLSearchParams({
+        page_ranges: els.ranges.value,
+        page_set: els.pageSet.value,
+        reverse: els.reverse.checked ? "1" : "",
+        number_up: els.nup.value,
+        layout: els.layout.value,
+        border: els.border.value,
+        orientation: els.orientation.value,
+        scaling: els.scaling.value,
+      });
+      try {
+        const layout = await api(`/api/previews/${item.preview.id}/layout?${params}`);
+        fillSheets(item, layout);
+      } catch (err) {
+        if (err.auth) continue;
+        // 生成不了“实际出纸”的预览时，退回显示原页面并标出不打印的页
+        fillPages(item);
+        item.summary.textContent = err.message;
+      }
     }
   }
 
@@ -469,31 +560,42 @@
 
   // -------------------------------------------------------------------- 放大看
 
-  function openViewer(item, page) {
+  function openViewer(item, index) {
     viewerItem = item;
-    showViewerPage(page);
+    showViewerPage(index);
     els.viewer.showModal();
   }
 
-  function showViewerPage(page) {
+  function viewerCaption(item, index) {
+    if (item.view.mode === "sheets") {
+      const pages = item.view.groups[index] || [];
+      const which = pages.length ? ` · 第 ${pages.join("、")} 页` : "";
+      return `第 ${index + 1} 张${which} / 共 ${item.figures.length} 张`;
+    }
+    const skipped = item.figures[index].classList.contains("skipped");
+    return `第 ${index + 1} 页 / 共 ${item.figures.length} 页${skipped ? "（这一页不会打印）" : ""}`;
+  }
+
+  function showViewerPage(index) {
     const item = viewerItem;
-    const figure = item.figures[page - 1];
+    const figure = item.figures[index];
     const thumbnail = figure.querySelector("img");
-    viewerPage = page;
+    viewerPage = index;
     // 先用缩略图顶着，更清楚的大图到了再换上
     if (thumbnail.src) els.viewerImg.src = thumbnail.src;
     else els.viewerImg.removeAttribute("src");
-    els.viewerImg.alt = `第 ${page} 页`;
-    const skipped = figure.classList.contains("skipped");
-    els.viewerCaption.textContent = `第 ${page} 页 / 共 ${item.preview.pages} 页${skipped ? "（这一页不会打印）" : ""}`;
-    els.viewerPrev.disabled = page <= 1;
-    els.viewerNext.disabled = page >= item.preview.pages;
+    els.viewerImg.alt = "";
+    els.viewerCaption.textContent = viewerCaption(item, index);
+    els.viewerPrev.disabled = index <= 0;
+    els.viewerNext.disabled = index >= item.figures.length - 1;
 
-    const request = pageUrl(item.preview, page, true);
+    const request = item.view.mode === "sheets"
+      ? sheetUrl(item.preview, item.view.token, index + 1, true)
+      : pageUrl(item.preview, index + 1, true);
     item.largeRequest = request;
     fetchPageImage(request)
       .then((url) => {
-        // 用户已经翻到别的页或者关掉了，这张图就不用了
+        // 用户已经翻到别处或者关掉了，这张图就不用了
         if (item.largeRequest !== request) return;
         item.urls.add(url);
         els.viewerImg.src = url;
@@ -506,8 +608,8 @@
 
   function stepViewer(offset) {
     if (!viewerItem) return;
-    const page = viewerPage + offset;
-    if (page >= 1 && page <= viewerItem.preview.pages) showViewerPage(page);
+    const index = viewerPage + offset;
+    if (index >= 0 && index < viewerItem.figures.length) showViewerPage(index);
   }
 
   // -------------------------------------------------------------------- 状态
@@ -650,6 +752,9 @@
     els.ranges.addEventListener(event, refreshSelection);
     els.pageSet.addEventListener(event, refreshSelection);
     els.nup.addEventListener(event, refreshSelection);
+    for (const el of [els.ranges, els.pageSet, els.reverse, els.nup, els.layout, els.border, els.orientation, els.scaling]) {
+      el.addEventListener(event, () => scheduleLayout());
+    }
   }
 
   els.viewerPrev.addEventListener("click", () => stepViewer(-1));

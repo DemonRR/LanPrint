@@ -12,7 +12,9 @@ from .printing import (
     print_preview,
     print_stream,
     printer_status,
+    preview_layout,
     preview_page,
+    preview_sheet,
     recent_jobs,
 )
 
@@ -68,6 +70,19 @@ def preview_create():
 def preview_page_image(preview_id, page):
     large = request.args.get("size") == "large"
     return send_file(preview_page(preview_id, page, _config(), large), mimetype="image/png", max_age=PREVIEW_TTL)
+
+
+@bp.get("/api/previews/<preview_id>/layout")
+def preview_layout_info(preview_id):
+    return jsonify(preview_layout(preview_id, request.args, _config()))
+
+
+@bp.get("/api/previews/<preview_id>/sheets/<token>/<int:sheet>")
+def preview_sheet_image(preview_id, token, sheet):
+    large = request.args.get("size") == "large"
+    return send_file(
+        preview_sheet(preview_id, token, sheet, _config(), large), mimetype="image/png", max_age=PREVIEW_TTL,
+    )
 
 
 @bp.delete("/api/previews/<preview_id>")

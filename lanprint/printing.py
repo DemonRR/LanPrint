@@ -1,4 +1,5 @@
 """文件识别、打印参数校验、提交前的文件处理与预览，以及经 pycups 提交、查询、删除打印任务。"""
+import hashlib
 import json
 import logging
 import re
@@ -621,13 +622,13 @@ def stage(stream, filename: str, cfg: Config) -> Staged:
         raise
 
 
-def _extract_pages(pdf: Path, pages: list[int], workdir: Path) -> Path:
+def _extract_pages(pdf: Path, pages: list[int], workdir: Path, name: str = "selected.pdf") -> Path:
     """按给定顺序把 PDF 里的这些页另存一份。"""
     from pypdf import PdfReader, PdfWriter
 
     writer = PdfWriter()
     writer.append(PdfReader(str(pdf)), pages=[page - 1 for page in pages], import_outline=False)
-    selected = workdir / "selected.pdf"
+    selected = workdir / name
     with selected.open("wb") as out:
         writer.write(out)
     return selected
@@ -807,6 +808,117 @@ def discard_preview(preview_id: str, cfg: Config) -> None:
     if not _PREVIEW_ID.match(preview_id or ""):
         return
     shutil.rmtree(_previews_dir(cfg) / preview_id, ignore_errors=True)
+
+
+# ------------------------------------------------- 按打印设置生成“实际出纸”的预览
+
+
+def _layout_token(pages: list[int], spec: PrintSpec) -> str:
+    """同一份文件、同样的选页和版式设置得到同一个编号，生成一次就能反复用。"""
+    payload = json.dumps(
+        [pages, spec.number_up, spec.layout, spec.border, spec.orientation, spec.scaling],
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
+
+
+def _filter_sheets(source: Path, spec: PrintSpec, target: Path, cfg: Config) -> bool:
+    """用 CUPS 自己的 pdftopdf 按设置生成拼版后的 PDF——和真正打印时走的是同一个过滤器。"""
+    ppd = cfg.state_dir / "queue.ppd"
+    exe = shutil.which("pdftopdf") or "/usr/lib/cups/filter/pdftopdf"
+    if not ppd.is_file() or not Path(exe).is_file():
+        return False
+    options = " ".join(
+        f"{key}={value}" for key, value in spec.cups_options(pages_selected=True).items() if key != "copies"
+    ).strip()
+    env = {
+        "CONTENT_TYPE": "application/pdf", "OUTPUT_TYPE": "printer/preview",
+        "FINAL_CONTENT_TYPE": "application/vnd.cups-raster",
+        "CUPS_DATADIR": "/usr/share/cups", "CUPS_SERVERBIN": "/usr/lib/cups", "CUPS_SERVERROOT": "/etc/cups",
+        "PATH": "/usr/lib/cups/filter:/usr/bin:/usr/sbin:/bin", "PPD": str(ppd), "CHARSET": "utf-8",
+    }
+    try:
+        with source.open("rb") as src, target.open("wb") as dst:
+            proc = subprocess.run(
+                [exe, "1", "lanprint", "preview", "1", f"copies=1 {options}".strip()],
+                stdin=src, stdout=dst, env=env, stderr=subprocess.DEVNULL, timeout=120,
+            )
+    except (OSError, subprocess.TimeoutExpired):
+        target.unlink(missing_ok=True)
+        return False
+    if proc.returncode != 0 or not target.is_file() or target.stat().st_size == 0:
+        target.unlink(missing_ok=True)
+        return False
+    return True
+
+
+def preview_layout(preview_id: str, params, cfg: Config) -> dict:
+    """按当前的打印设置算出每一张纸长什么样。
+
+    选页和拼版都用和打印时相同的代码：先选页，再交给 CUPS 的 pdftopdf 拼版、旋转、缩放、加边框。
+    返回每一张的尺寸和它上面有哪些页，页面用这些信息显示缩略图。
+    """
+    directory, meta = _preview_record(preview_id, cfg)
+    if not meta["is_pdf"] or not meta["pages"]:
+        raise PrintError("这个文件没有页面预览", 404)
+    spec = parse_print_spec(
+        params.get("copies", "1"), params.get("page_ranges", ""), params.get("page_set", "all"),
+        params.get("reverse", ""), params.get("number_up", "1"), params.get("layout", "lrtb"),
+        params.get("border", "none"), params.get("orientation", "portrait"), params.get("scaling", "auto"),
+    )
+    pages = spec.selected_pages(meta["pages"])
+    if not pages:
+        raise PrintError("所选的页码范围里没有可打印的页")
+
+    token = _layout_token(pages, spec)
+    sheets_pdf = directory / f"layout-{token}.pdf"
+    if not sheets_pdf.is_file():
+        source = directory / meta["file"]
+        if pages != list(range(1, meta["pages"] + 1)):
+            try:
+                source = _extract_pages(source, pages, directory, f"selected-{token}.pdf")
+            except Exception as exc:
+                LOG.warning("无法按页码拆分 PDF，改用 CUPS 在打印时选页：%s", exc)
+                raise PrintError("这个文件无法按页码预览，请直接打印", 422) from exc
+        if not _filter_sheets(source, spec, sheets_pdf, cfg):
+            raise PrintError("服务器上生成打印效果预览失败，可以直接打印", 503)
+        # 设置改过以后，旧的预览文件和图片就没用了
+        for old in directory.glob("layout-*.pdf"):
+            if old != sheets_pdf:
+                old.unlink(missing_ok=True)
+        for old in (directory / "sheets").glob("*.png"):
+            if not old.name.startswith(f"{token}-"):
+                old.unlink(missing_ok=True)
+
+    sizes = pdf_page_sizes(sheets_pdf)
+    groups = [pages[index:index + spec.number_up] for index in range(0, len(pages), spec.number_up)]
+    return {
+        "token": token,
+        "sheets": len(groups),
+        "page_sizes": sizes,
+        "groups": groups,
+        "printed_pages": len(pages),
+        "total_pages": meta["pages"],
+    }
+
+
+def preview_sheet(preview_id: str, token: str, sheet: int, cfg: Config, large: bool = False) -> Path:
+    """预览里第几张纸的图片。第一次访问时渲染，之后直接用渲染好的。"""
+    directory, meta = _preview_record(preview_id, cfg)
+    if not re.fullmatch(r"[0-9a-f]{12}", token or ""):
+        raise PrintError("预览已更新，请重新加载", 404)
+    sheets_pdf = directory / f"layout-{token}.pdf"
+    if not sheets_pdf.is_file():
+        raise PrintError("预览已更新，请重新加载", 404)
+    sizes = pdf_page_sizes(sheets_pdf) or []
+    if not 1 <= sheet <= len(sizes):
+        raise PrintError("没有这一张", 404)
+    width = PREVIEW_WIDTH * (2 if large else 1)
+    image = directory / "sheets" / f"{token}-{sheet}-{width}.png"
+    if not image.is_file():
+        image.parent.mkdir(exist_ok=True)
+        render_pdf_page(sheets_pdf, sheet, image, width)
+    return image
 
 
 def print_preview(preview_id: str, form, cfg: Config, client: str) -> dict:

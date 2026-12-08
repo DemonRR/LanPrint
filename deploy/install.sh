@@ -41,6 +41,16 @@ fi
 chmod 600 "$ENV_FILE"  # 里面有访问密码
 install -m 644 "$SRC_DIR/deploy/lanprint.service" "$UNIT_FILE"
 
+# 预览“实际出纸的样子”要用 CUPS 的过滤器，它需要读队列的 PPD；
+# /etc/cups/ppd 下的文件是 0600 root:lp，服务用户读不到，复制一份到状态目录
+printer=$(sed -n 's/^LANPRINT_PRINTER=//p' "$ENV_FILE" | tail -1)
+printer=${printer:-$(lpstat -d 2>/dev/null | sed 's/^[^:]*: //')}
+if [[ -n "$printer" && -f "/etc/cups/ppd/${printer}.ppd" ]]; then
+  install -o lanprint -g lanprint -m 644 "/etc/cups/ppd/${printer}.ppd" "$STATE_DIR/queue.ppd"
+else
+  rm -f "$STATE_DIR/queue.ppd"
+fi
+
 # 监听端口只对指定网段开放；默认取默认路由所在网卡的网段
 port=$(sed -n 's/^LANPRINT_PORT=//p' "$ENV_FILE" | tail -1)
 port=${port:-18080}
