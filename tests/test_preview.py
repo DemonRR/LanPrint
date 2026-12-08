@@ -59,41 +59,116 @@ def make_preview(tmp_path, count=3, filename="登记表.pdf", **overrides):
 
 
 @pytest.mark.parametrize(
-    "total,ranges,expected",
+    "total,ranges,page_set,reverse,expected",
     [
-        (6, "", [1, 2, 3, 4, 5, 6]),
-        (6, "2-4", [2, 3, 4]),
+        (6, "", "all", "", [1, 2, 3, 4, 5, 6]),
+        (6, "2-4", "all", "", [2, 3, 4]),
         # 倒着写、重复、超出总页数的页码都没关系
-        (6, "4-2,2,9", [2, 3, 4]),
-        (6, "1,3,5", [1, 3, 5]),
-        (6, "5-4", [4, 5]),
-        (6, "1-999", [1, 2, 3, 4, 5, 6]),
-        (6, "9", []),
-        (6, "7-9", []),
+        (6, "4-2,2,9", "all", "", [2, 3, 4]),
+        (6, "1,3,5", "all", "", [1, 3, 5]),
+        (6, "1-999", "all", "", [1, 2, 3, 4, 5, 6]),
+        (6, "9", "all", "", []),
+        # 奇偶按页面的页码算，和打印对话框里“奇数页/偶数页”的意思一样
+        (6, "", "odd", "", [1, 3, 5]),
+        (6, "", "even", "", [2, 4, 6]),
+        (6, "2-5", "odd", "", [3, 5]),
+        (6, "2-5", "even", "", [2, 4]),
+        # 逆序只改变顺序，不改变选哪些页
+        (6, "", "all", "1", [6, 5, 4, 3, 2, 1]),
+        (6, "2-5", "even", "1", [4, 2]),
     ],
 )
-def test_selected_pages(total, ranges, expected):
-    assert parse_print_spec("1", ranges).selected_pages(total) == expected
+def test_selected_pages(total, ranges, page_set, reverse, expected):
+    assert parse_print_spec("1", ranges, page_set, reverse).selected_pages(total) == expected
 
 
-def test_page_ranges_go_to_cups_unchanged(tmp_path, monkeypatch, no_trimming):
+def test_options_for_cups():
+    spec = parse_print_spec("2", "4-2,7", "even", "", "4", "tblr", "single", "landscape", "none")
+
+    assert spec.cups_options() == {
+        "copies": "2", "page-ranges": "2-4,7", "page-set": "even",
+        "number-up": "4", "number-up-layout": "tblr", "page-border": "single",
+        "orientation-requested": "4", "print-scaling": "none",
+    }
+    # 页已经由 LanPrint 选好，CUPS 只管份数和版式
+    assert spec.cups_options(pages_selected=True) == {
+        "copies": "2", "number-up": "4", "number-up-layout": "tblr",
+        "page-border": "single", "orientation-requested": "4", "print-scaling": "none",
+    }
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"number_up": "3"},
+        {"layout": "x"},
+        {"border": "x"},
+        {"orientation": "x"},
+        {"scaling": "x"},
+        {"page_set": "x"},
+    ],
+)
+def test_rejects_bad_print_options(options):
+    with pytest.raises(PrintError):
+        parse_print_spec("1", "", **options)
+
+
+def test_print_stream_extracts_selected_pages(tmp_path, monkeypatch, no_trimming):
     seen = {}
 
     def fake_submit(path, title, options, printer):
-        seen.update(name=path.name, options=options, title=title)
+        seen.update(name=path.name, pages=page_numbers(path), options=options)
         return 7
 
     monkeypatch.setattr(printing, "submit", fake_submit)
     source = pdf_with_pages(tmp_path / "in.pdf", 6)
 
     result = print_stream(
-        io.BytesIO(source.read_bytes()), "文件.PDF", {"page_ranges": "4-2,6", "copies": "3"}, make_config(tmp_path), "",
+        io.BytesIO(source.read_bytes()), "文件.PDF",
+        {"page_ranges": "4-2,6", "copies": "3", "number_up": "2", "layout": "tblr"},
+        make_config(tmp_path), "",
     )
 
-    # 选页由 CUPS 做，提交的就是上传上来的那个文件
     assert result["job_id"] == 7 and result["title"] == "文件.PDF"
-    assert seen == {"name": "upload", "options": {"copies": "3", "page-ranges": "2-4,6"}, "title": "文件.PDF"}
+    # 只含选中的页，按原顺序；页码和奇偶不再交给 CUPS
+    assert seen == {
+        "name": "selected.pdf", "pages": [2, 3, 4, 6],
+        "options": {"copies": "3", "number-up": "2", "number-up-layout": "tblr"},
+    }
     assert list((tmp_path / "spool").iterdir()) == []
+
+
+def test_print_stream_applies_odd_even_and_reverse(tmp_path, monkeypatch, no_trimming):
+    seen = {}
+
+    def fake_submit(path, title, options, printer):
+        seen.update(pages=page_numbers(path), options=options)
+        return 1
+
+    monkeypatch.setattr(printing, "submit", fake_submit)
+    source = pdf_with_pages(tmp_path / "in.pdf", 6)
+
+    print_stream(io.BytesIO(source.read_bytes()), "文件.pdf", {"page_set": "odd"}, make_config(tmp_path), "")
+    assert seen == {"pages": [1, 3, 5], "options": {"copies": "1"}}
+
+    print_stream(io.BytesIO(source.read_bytes()), "文件.pdf", {"reverse": "1"}, make_config(tmp_path), "")
+    assert seen == {"pages": [6, 5, 4, 3, 2, 1], "options": {"copies": "1"}}
+
+
+def test_all_pages_in_order_are_submitted_as_uploaded(tmp_path, monkeypatch, no_trimming):
+    seen = {}
+
+    def fake_submit(path, title, options, printer):
+        seen.update(name=path.name, options=options)
+        return 1
+
+    monkeypatch.setattr(printing, "submit", fake_submit)
+    source = pdf_with_pages(tmp_path / "in.pdf", 6)
+
+    print_stream(io.BytesIO(source.read_bytes()), "文件.pdf", {"page_ranges": "1-999"}, make_config(tmp_path), "")
+
+    # 没有要排除的页，不用另存一份
+    assert seen == {"name": "upload", "options": {"copies": "1"}}
 
 
 def test_nothing_to_print_is_reported_instead_of_submitting_an_empty_job(tmp_path, monkeypatch, no_trimming):
@@ -125,9 +200,12 @@ def test_page_ranges_are_not_checked_when_the_page_count_is_unknown(tmp_path, mo
 
     monkeypatch.setattr(printing, "submit", fake_submit)
 
-    print_stream(io.BytesIO(data), filename, {"page_ranges": "9"}, make_config(tmp_path), "")
+    # 选不了页的文件，页码和奇偶原样交给 CUPS；逆序这类做不到的就忽略
+    print_stream(io.BytesIO(data), filename,
+                 {"page_ranges": "9", "page_set": "odd", "reverse": "1", "number_up": "2"},
+                 make_config(tmp_path), "")
 
-    assert seen == {"options": {"copies": "1", "page-ranges": "9"}}
+    assert seen == {"options": {"copies": "1", "page-ranges": "9", "page-set": "odd", "number-up": "2", "number-up-layout": "lrtb"}}
 
 
 # ---------------------------------------------------------------------- 预览
@@ -216,7 +294,7 @@ def test_print_preview_submits_the_staged_file_and_removes_it(tmp_path, monkeypa
     result = printing.print_preview(preview["id"], {"page_ranges": "2,4", "copies": "2"}, cfg, "10.0.0.9")
 
     assert result == {"job_id": 99, "title": "登记表.pdf", "blank_pages_removed": 0, "layout_warning": ""}
-    assert submitted == [("upload", directory, "登记表.pdf", {"copies": "2", "page-ranges": "2,4"})]
+    assert submitted == [("selected.pdf", directory, "登记表.pdf", {"copies": "2"})]
     assert printing.lookup(99) == {"client": "10.0.0.9"}
     # 打印过了，服务器上不再留这份文件
     assert not directory.exists()
@@ -336,7 +414,7 @@ def test_preview_then_print_over_http(tmp_path, client):
     assert res.get_json() == {
         "message": "已提交打印", "job_id": 99, "title": "登记表.pdf", "blank_pages_removed": 0, "layout_warning": "",
     }
-    assert submitted == [("upload", {"copies": "1", "page-ranges": "2-3"})]
+    assert submitted == [("selected.pdf", {"copies": "1"})]
     # 打印过以后预览就删了
     assert browser.get(f"/api/previews/{preview['id']}/pages/1", headers=headers).status_code == 404
 

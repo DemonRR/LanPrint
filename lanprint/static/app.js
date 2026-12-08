@@ -40,6 +40,13 @@
     fileInput: $("file-input"),
     copies: $("copies"),
     ranges: $("page-ranges"),
+    pageSet: $("page-set"),
+    reverse: $("reverse"),
+    nup: $("number-up"),
+    layout: $("layout"),
+    border: $("border"),
+    orientation: $("orientation"),
+    scaling: $("scaling"),
     printBtn: $("print-btn"),
     queue: $("queue-list"),
     previewCard: $("preview-card"),
@@ -338,22 +345,36 @@
     return pages;
   }
 
-  function describe(pages, total) {
-    if (pages.size === 0) return "按现在的页码没有可打印的页，请检查页码";
-    if (pages.size === total) return `共 ${total} 页`;
-    return `将打印 ${pages.size} 页，变暗的页不打印`;
+  // 和服务器上一样：先按页码范围选，再按页面的奇偶筛（逆序不改变哪些页会打印）
+  function selectPages(ranges, total, pageSet) {
+    let pages = [...planPages(ranges, total)].sort((a, b) => a - b);
+    if (pageSet !== "all") {
+      const wanted = pageSet === "odd" ? 1 : 0;
+      pages = pages.filter((page) => page % 2 === wanted);
+    }
+    return pages;
   }
 
-  // 改了页码之后，重新标出不打印的页
+  function describe(pages, total, nUp) {
+    if (pages.length === 0) return "按现在的设置没有可打印的页，请检查页码";
+    const sheets = Math.ceil(pages.length / nUp);
+    const layout = nUp > 1 ? `，拼成 ${sheets} 张` : "";
+    if (pages.length === total) return `共 ${total} 页${layout}`;
+    return `将打印 ${pages.length} 页${layout}，变暗的页不打印`;
+  }
+
+  // 改了页码、奇偶或每张页数之后，重新标出不打印的页
   function refreshSelection() {
     const ranges = parseRanges(els.ranges.value);
+    const nUp = Number(els.nup.value);
     for (const item of queue) {
       if (!item.preview || !item.preview.pages) continue;
       const total = item.preview.pages;
-      const pages = ranges && planPages(ranges, total);
-      item.summary.textContent = describe(pages, total);
+      const pages = ranges && selectPages(ranges, total, els.pageSet.value);
+      item.summary.textContent = describe(pages, total, nUp);
+      const chosen = new Set(pages || []);
       item.figures.forEach((figure, index) => {
-        figure.classList.toggle("skipped", pages !== null && !pages.has(index + 1));
+        figure.classList.toggle("skipped", pages !== null && !chosen.has(index + 1));
       });
     }
   }
@@ -376,6 +397,13 @@
     const form = new FormData();
     form.append("copies", els.copies.value);
     form.append("page_ranges", els.ranges.value);
+    form.append("page_set", els.pageSet.value);
+    if (els.reverse.checked) form.append("reverse", "1");
+    form.append("number_up", els.nup.value);
+    form.append("layout", els.layout.value);
+    form.append("border", els.border.value);
+    form.append("orientation", els.orientation.value);
+    form.append("scaling", els.scaling.value);
     for (const [name, value] of Object.entries(fields)) form.append(name, value);
     return form;
   }
@@ -620,6 +648,8 @@
 
   for (const event of ["input", "change"]) {
     els.ranges.addEventListener(event, refreshSelection);
+    els.pageSet.addEventListener(event, refreshSelection);
+    els.nup.addEventListener(event, refreshSelection);
   }
 
   els.viewerPrev.addEventListener("click", () => stepViewer(-1));

@@ -33,8 +33,58 @@
         <label class="grow">页码
           <input id="page-ranges" type="text" placeholder="留空 = 全部，如 1-3,5" autocomplete="off">
         </label>
+        <label>奇偶页面
+          <select id="page-set">
+            <option value="all">全部</option>
+            <option value="odd">奇数页</option>
+            <option value="even">偶数页</option>
+          </select>
+        </label>
+        <label class="check">
+          <input id="reverse" type="checkbox">
+          逆序打印
+        </label>
+        <label>每张页数
+          <select id="number-up">
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="4">4</option>
+            <option value="6">6</option>
+            <option value="9">9</option>
+          </select>
+        </label>
+        <label>页面顺序
+          <select id="layout">
+            <option value="lrtb">Z 字形</option>
+            <option value="rlbt">倒 Z 字形</option>
+            <option value="tblr">N 字形</option>
+            <option value="btlr">倒 N 字形</option>
+          </select>
+        </label>
+        <label>打印边框
+          <select id="border">
+            <option value="none">无</option>
+            <option value="single">单线</option>
+            <option value="double">双线</option>
+          </select>
+        </label>
+        <label>纸张方向
+          <select id="orientation">
+            <option value="portrait">纵向</option>
+            <option value="landscape">横向</option>
+          </select>
+        </label>
+        <label>缩放
+          <select id="scaling">
+            <option value="auto">适应纸张</option>
+            <option value="none">实际大小</option>
+          </select>
+        </label>
       </div>
-      <p class="hint options-hint">页码可以用逗号隔开填多段。填了页码后，预览里变暗的页不会打印。</p>
+      <p class="hint options-hint">
+        打印机只有 A4 纸、只能黑白打印。需要手动双面时：先选“奇数页”打印，把纸翻面放回，再选“偶数页”。
+        “每张页数”会把多页缩小拼到一张纸上，只有选了 2 页以上，页面顺序和边框才起作用。
+      </p>
 
       <button id="print-btn" class="btn btn-primary" type="button" disabled>打印</button>
       <ul id="queue-list" class="queue-list" aria-live="polite"></ul>

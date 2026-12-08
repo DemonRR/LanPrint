@@ -120,7 +120,7 @@ a { color: var(--primary); }
 
 .options {
   display: grid;
-  grid-template-columns: auto 1fr;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   margin: 16px 0 10px;
 }
@@ -132,6 +132,19 @@ a { color: var(--primary); }
   font-size: 14px;
   color: var(--muted);
 }
+
+.options label.grow { grid-column: span 2; }
+
+.options label.check {
+  flex-direction: row;
+  align-items: center;
+  gap: 8px;
+  align-self: end;
+  padding-bottom: 9px;
+  color: var(--text);
+}
+
+.options label.check input { width: 16px; height: 16px; }
 
 .options input, .options select {
   min-width: 0;

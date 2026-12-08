@@ -301,6 +301,14 @@ def trim_trailing_blank_pages(pdf: Path, workdir: Path) -> tuple[Path, int]:
 
 # -------------------------------------------------------------------- 打印参数
 
+NUMBER_UP_CHOICES = (1, 2, 4, 6, 9)
+PAGE_SET_CHOICES = {"all", "odd", "even"}
+# 一张纸打多页时，页面的排布顺序：Z 字形、倒 Z、N 字形、倒 N
+LAYOUT_CHOICES = {"lrtb", "rlbt", "tblr", "btlr"}
+BORDER_CHOICES = {"none", "single", "double"}
+ORIENTATION_CHOICES = {"portrait", "landscape"}
+SCALING_CHOICES = {"auto", "none"}  # auto：内容比纸大时缩小；none：实际大小，超出部分裁掉
+
 
 @dataclass(frozen=True)
 class PrintSpec:
@@ -308,21 +316,59 @@ class PrintSpec:
 
     copies: int
     ranges: tuple[tuple[int, int], ...]  # 页码范围（闭区间）
+    page_set: str = "all"
+    reverse: bool = False
+    number_up: int = 1
+    layout: str = "lrtb"
+    border: str = "none"
+    orientation: str = "portrait"
+    scaling: str = "auto"
 
-    def cups_options(self) -> dict[str, str]:
+    def cups_options(self, pages_selected: bool = False) -> dict[str, str]:
+        """交给 CUPS 的作业选项。
+
+        pages_selected 表示页码和奇偶页已经由 LanPrint 选好（PDF 会另存一份只含这些页的文件），
+        这时不能再把 page-ranges / page-set 交给 CUPS，否则会选两次。
+        """
         options = {"copies": str(self.copies)}
-        if self.ranges:
-            options["page-ranges"] = ",".join(f"{low}-{high}" if low != high else str(low) for low, high in self.ranges)
+        if not pages_selected:
+            if self.ranges:
+                options["page-ranges"] = ",".join(
+                    f"{low}-{high}" if low != high else str(low) for low, high in self.ranges)
+            if self.page_set != "all":
+                options["page-set"] = self.page_set
+        if self.number_up > 1:
+            options["number-up"] = str(self.number_up)
+            options["number-up-layout"] = self.layout
+        if self.border != "none":
+            options["page-border"] = self.border
+        if self.orientation == "landscape":
+            options["orientation-requested"] = "4"
+        if self.scaling == "none":
+            options["print-scaling"] = "none"
         return options
 
     def selected_pages(self, total: int) -> list[int]:
-        """按页码范围算出哪些页会打印：从小到大，重复的和超出总页数的都不要。页码留空就是全部。"""
-        if not self.ranges:
-            return list(range(1, total + 1))
-        return sorted({page for low, high in self.ranges for page in range(low, min(high, total) + 1)})
+        """算出要打印的页，以及它们的顺序。
+
+        先按页码范围选（留空就是全部），再按页面的奇偶筛（奇数页 / 偶数页，手动双面用），
+        需要逆序时把结果倒过来。重复的和超出总页数的页码都不要。
+        """
+        if self.ranges:
+            pages = sorted({page for low, high in self.ranges for page in range(low, min(high, total) + 1)})
+        else:
+            pages = list(range(1, total + 1))
+        if self.page_set != "all":
+            wanted = 1 if self.page_set == "odd" else 0
+            pages = [page for page in pages if page % 2 == wanted]
+        if self.reverse:
+            pages.reverse()
+        return pages
 
 
-def parse_print_spec(copies: str, page_ranges: str) -> PrintSpec:
+def parse_print_spec(copies: str, page_ranges: str, page_set: str = "all", reverse: str = "",
+                     number_up: str = "1", layout: str = "lrtb", border: str = "none",
+                     orientation: str = "portrait", scaling: str = "auto") -> PrintSpec:
     """校验表单里的打印参数，不合法的值直接报错。"""
     try:
         n_copies = int((copies or "1").strip())
@@ -342,7 +388,38 @@ def parse_print_spec(copies: str, page_ranges: str) -> PrintSpec:
                 raise PrintError("页码从 1 开始")
             ranges.append(tuple(sorted((first, last))))
 
-    return PrintSpec(n_copies, tuple(ranges))
+    page_set = (page_set or "all").strip()
+    if page_set not in PAGE_SET_CHOICES:
+        raise PrintError("奇偶页选项不正确")
+
+    try:
+        n_up = int(number_up or "1")
+    except ValueError:
+        raise PrintError("每张页数的取值不正确")
+    if n_up not in NUMBER_UP_CHOICES:
+        raise PrintError("一张纸打几页，只能是 1、2、4、6 或 9")
+
+    layout = (layout or "lrtb").strip()
+    if layout not in LAYOUT_CHOICES:
+        raise PrintError("页面顺序的取值不正确")
+
+    border = (border or "none").strip()
+    if border not in BORDER_CHOICES:
+        raise PrintError("打印边框的取值不正确")
+
+    orientation = (orientation or "portrait").strip()
+    if orientation not in ORIENTATION_CHOICES:
+        raise PrintError("纸张方向的取值不正确")
+
+    scaling = (scaling or "auto").strip()
+    if scaling not in SCALING_CHOICES:
+        raise PrintError("缩放的取值不正确")
+
+    return PrintSpec(
+        copies=n_copies, ranges=tuple(ranges), page_set=page_set,
+        reverse=str(reverse).strip().lower() in {"1", "true", "on", "yes"},
+        number_up=n_up, layout=layout, border=border, orientation=orientation, scaling=scaling,
+    )
 
 
 # ------------------------------------------------------------------- CUPS 操作
@@ -544,17 +621,49 @@ def stage(stream, filename: str, cfg: Config) -> Staged:
         raise
 
 
-def _check_page_selection(staged: Staged, spec: PrintSpec) -> None:
-    """选的页码在文档里一页都没有时直接报错，不让一个什么都不打的任务排进队列。"""
-    if staged.is_pdf and staged.pages and not spec.selected_pages(staged.pages):
+def _extract_pages(pdf: Path, pages: list[int], workdir: Path) -> Path:
+    """按给定顺序把 PDF 里的这些页另存一份。"""
+    from pypdf import PdfReader, PdfWriter
+
+    writer = PdfWriter()
+    writer.append(PdfReader(str(pdf)), pages=[page - 1 for page in pages], import_outline=False)
+    selected = workdir / "selected.pdf"
+    with selected.open("wb") as out:
+        writer.write(out)
+    return selected
+
+
+def _prepare_job(staged: Staged, spec: PrintSpec) -> tuple[Path, dict[str, str]]:
+    """按参数准备好要提交的文件和 CUPS 选项。
+
+    PDF 的页码、奇偶页和逆序由 LanPrint 自己选好页，CUPS 只负责拼版：
+    这样“偶数页”不会像 CUPS 那样在末尾多出一张空白，逆序也才有办法实现。
+    文本和 PostScript 选不了页，读不出页数的 PDF 也一样，它们把选项原样交给 CUPS。
+    """
+    if not staged.is_pdf or not staged.pages:
+        return staged.path, spec.cups_options()
+    pages = spec.selected_pages(staged.pages)
+    if not pages:
         raise PrintError("所选的页码范围里没有可打印的页")
+    if pages == list(range(1, staged.pages + 1)):
+        return staged.path, spec.cups_options(pages_selected=True)
+    try:
+        return _extract_pages(staged.path, pages, staged.workdir), spec.cups_options(pages_selected=True)
+    except Exception as exc:
+        # 这个 PDF 拆不了页（加密、结构损坏等），退回让 CUPS 按选项选页
+        LOG.warning("无法按页码拆分 PDF，改由 CUPS 选页：%s", exc)
+        return staged.path, spec.cups_options()
 
 
 def submit_staged(staged: Staged, form, cfg: Config, client: str) -> dict:
     """按表单里的打印参数把暂存的文件交给 CUPS，返回任务号等信息。"""
-    spec = parse_print_spec(form.get("copies", "1"), form.get("page_ranges", ""))
-    _check_page_selection(staged, spec)
-    job_id = submit(staged.path, staged.title, spec.cups_options(), cfg.printer)
+    spec = parse_print_spec(
+        form.get("copies", "1"), form.get("page_ranges", ""), form.get("page_set", "all"),
+        form.get("reverse", ""), form.get("number_up", "1"), form.get("layout", "lrtb"),
+        form.get("border", "none"), form.get("orientation", "portrait"), form.get("scaling", "auto"),
+    )
+    path, options = _prepare_job(staged, spec)
+    job_id = submit(path, staged.title, options, cfg.printer)
     remember(job_id, client)
     return {
         "job_id": job_id, "title": staged.title,
