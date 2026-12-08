@@ -3,105 +3,116 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#1f6feb">
+  <meta name="theme-color" content="#f5f5f7">
   <title>局域网打印</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='4' y='7' width='16' height='10' rx='2' fill='%231f6feb'/%3E%3Crect x='7' y='13' width='10' height='7' rx='1' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect x='4' y='7' width='16' height='10' rx='2' fill='%230071e3'/%3E%3Crect x='7' y='13' width='10' height='7' rx='1' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
 <body data-auth-required="{{ '1' if access_required else '0' }}">
-  <main class="page">
-    <header class="topbar">
-      <div class="topbar-text">
+  <main class="shell">
+    <header class="app-header">
+      <div class="brand">
         <h1>局域网打印</h1>
         <p class="printer-line"><span id="printer-name">正在连接打印服务…</span></p>
       </div>
-      <span id="printer-state" class="badge badge-unknown">连接中</span>
+      <span id="printer-state" class="badge">连接中</span>
     </header>
     <p id="printer-note" class="note" hidden></p>
 
-    <section class="card">
-      <label class="dropzone" id="dropzone" for="file-input">
-        <input id="file-input" class="visually-hidden" type="file" multiple accept="{{ accept }}">
-        <span class="dropzone-title"><strong>点击选择文件</strong>，或把文件拖到这里</span>
-        <span class="hint">支持 PDF、Word、Excel、PPT、文本，单个文件不超过 {{ max_file_mb }} MB。选好后会先显示预览</span>
-      </label>
+    <div class="workspace">
+      <section class="panel controls">
+        <label class="dropzone" id="dropzone" for="file-input">
+          <input id="file-input" class="visually-hidden" type="file" multiple accept="{{ accept }}">
+          <span class="dropzone-title"><strong>点击选择文件</strong>，或把文件拖到这里</span>
+          <span class="hint">PDF、Word、Excel、PPT、文本，最大 {{ max_file_mb }} MB</span>
+        </label>
 
-      <div class="options">
-        <label>份数
-          <input id="copies" type="number" inputmode="numeric" min="1" max="99" value="1">
-        </label>
-        <label class="grow">页码
-          <input id="page-ranges" type="text" placeholder="留空 = 全部，如 1-3,5" autocomplete="off">
-        </label>
-        <label>奇偶页面
-          <select id="page-set">
-            <option value="all">全部</option>
-            <option value="odd">奇数页</option>
-            <option value="even">偶数页</option>
-          </select>
-        </label>
-        <label class="check">
-          <input id="reverse" type="checkbox">
-          逆序打印
-        </label>
-        <label>每张页数
-          <select id="number-up">
-            <option value="1">1</option>
-            <option value="2">2</option>
-            <option value="4">4</option>
-            <option value="6">6</option>
-            <option value="9">9</option>
-          </select>
-        </label>
-        <label>页面顺序
-          <select id="layout">
-            <option value="lrtb">Z 字形</option>
-            <option value="rlbt">倒 Z 字形</option>
-            <option value="tblr">N 字形</option>
-            <option value="btlr">倒 N 字形</option>
-          </select>
-        </label>
-        <label>打印边框
-          <select id="border">
-            <option value="none">无</option>
-            <option value="single">单线</option>
-            <option value="double">双线</option>
-          </select>
-        </label>
-        <label>纸张方向
-          <select id="orientation">
-            <option value="portrait">纵向</option>
-            <option value="landscape">横向</option>
-          </select>
-        </label>
-        <label>缩放
-          <select id="scaling">
-            <option value="auto">适应纸张</option>
-            <option value="none">实际大小</option>
-          </select>
-        </label>
-      </div>
-      <p class="hint options-hint">
-        打印机只有 A4 纸、只能黑白打印。需要手动双面时：先选“奇数页”打印，把纸翻面放回，再选“偶数页”。
-        “每张页数”大于 1 时会把多页缩小拼到一张纸上；每张 2 页总是左右并排，4 页以上可以用“页面顺序”选 Z 按行排还是 N 按列排。
-        拼版时纸张方向由拼版决定，不用再选。
-        横向或拼版打印时纸还是 A4，出纸后可能要转纸阅读。
-      </p>
+        <div class="group">
+          <h2 class="group-title">打印设置</h2>
+          <div class="options">
+            <label>份数
+              <input id="copies" type="number" inputmode="numeric" min="1" max="99" value="1">
+            </label>
+            <label>奇偶页面
+              <select id="page-set">
+                <option value="all">全部</option>
+                <option value="odd">奇数页</option>
+                <option value="even">偶数页</option>
+              </select>
+            </label>
+            <label class="grow">页码
+              <input id="page-ranges" type="text" placeholder="留空 = 全部，如 1-3,5" autocomplete="off">
+            </label>
+            <label>每张页数
+              <select id="number-up">
+                <option value="1">1</option>
+                <option value="2">2</option>
+                <option value="4">4</option>
+                <option value="6">6</option>
+                <option value="9">9</option>
+              </select>
+            </label>
+            <label>页面顺序
+              <select id="layout">
+                <option value="lrtb">Z 字形</option>
+                <option value="rlbt">倒 Z 字形</option>
+                <option value="tblr">N 字形</option>
+                <option value="btlr">倒 N 字形</option>
+              </select>
+            </label>
+            <label>打印边框
+              <select id="border">
+                <option value="none">无</option>
+                <option value="single">单线</option>
+                <option value="double">双线</option>
+              </select>
+            </label>
+            <label>纸张方向
+              <select id="orientation">
+                <option value="portrait">纵向</option>
+                <option value="landscape">横向</option>
+              </select>
+            </label>
+            <label>缩放
+              <select id="scaling">
+                <option value="auto">适应纸张</option>
+                <option value="none">实际大小</option>
+              </select>
+            </label>
+            <label class="check">
+              <input id="reverse" type="checkbox">
+              逆序打印
+            </label>
+          </div>
+          <details class="help">
+            <summary>打印说明</summary>
+            <p>只有 A4 纸、只能黑白打印。手动双面：先打“奇数页”，纸翻面放回，再打“偶数页”。</p>
+            <p>每张 2 页总是左右并排；4 页以上可以用“页面顺序”选 Z 按行、N 按列。横向或拼版时出纸后可能要转纸阅读。</p>
+          </details>
+        </div>
 
-      <button id="print-btn" class="btn btn-primary" type="button" disabled>打印</button>
-      <ul id="queue-list" class="queue-list" aria-live="polite"></ul>
-    </section>
+        <button id="print-btn" class="btn btn-primary btn-print" type="button" disabled>打印</button>
+        <ul id="queue-list" class="queue-list" aria-live="polite"></ul>
+      </section>
 
-    <section id="preview-card" class="card" hidden>
-      <div class="card-head">
-        <h2>预览</h2>
-        <span class="hint">点一页可以放大看</span>
-      </div>
-      <div id="preview-list"></div>
-    </section>
+      <section id="preview-card" class="panel preview">
+        <div class="panel-head">
+          <h2>预览</h2>
+          <span class="hint">点一张可以放大看</span>
+        </div>
+        <div id="preview-empty" class="preview-empty">
+          <svg class="empty-art" viewBox="0 0 48 48" aria-hidden="true">
+            <rect x="10" y="6" width="28" height="36" rx="4" fill="none" stroke="currentColor" stroke-width="2"/>
+            <path d="M17 16h14M17 23h14M17 30h9" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <p>选择文件后，这里显示实际出纸的样子</p>
+        </div>
+        <div id="preview-list"></div>
+      </section>
+    </div>
 
-    <section class="card">
-      <div class="card-head">
+    <section class="panel jobs-panel">
+      <div class="panel-head">
         <h2>打印任务</h2>
         <span class="hint">最近 {{ job_limit }} 条，自动刷新</span>
       </div>

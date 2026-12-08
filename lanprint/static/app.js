@@ -50,6 +50,7 @@
     printBtn: $("print-btn"),
     queue: $("queue-list"),
     previewCard: $("preview-card"),
+    previewEmpty: $("preview-empty"),
     previewList: $("preview-list"),
     viewer: $("viewer"),
     viewerImg: $("viewer-img"),
@@ -164,7 +165,7 @@
     if (els.viewer.open) els.viewer.close();
     els.queue.replaceChildren();
     els.previewList.replaceChildren();
-    els.previewCard.hidden = true;
+    els.previewEmpty.hidden = false;
     queue = files.map((file) => {
       const row = document.createElement("li");
       const name = document.createElement("span");
@@ -342,7 +343,7 @@
     }
 
     els.previewList.append(section);
-    els.previewCard.hidden = false;
+    els.previewEmpty.hidden = true;
     if (preview.pages) scheduleLayout(0);
   }
 
@@ -353,7 +354,7 @@
     item.view = null;
     item.preview = null;
     if (viewerItem === item && els.viewer.open) els.viewer.close();
-    els.previewCard.hidden = !els.previewList.childElementCount;
+    els.previewEmpty.hidden = els.previewList.childElementCount > 0;
   }
 
   // 缩略图等到快滚进屏幕时再加载，几十页的文档不会一上来就全部下载
