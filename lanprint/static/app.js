@@ -4,6 +4,13 @@
   const $ = (id) => document.getElementById(id);
   const AUTH_REQUIRED = document.body.dataset.authRequired === "1";
   const CODE_KEY = "lanprint.accessCode";
+  // 服务端认的文件类型；选文件、拖文件时先在这里拦一道，不支持的文件不会传上去
+  const ACCEPTED = new Set(
+    (document.body.dataset.accept || "").split(",")
+      .map((item) => item.trim().replace(/^\./, "").toLowerCase())
+      .filter(Boolean));
+  const MAX_FILE_MB = Number(document.body.dataset.maxFileMb || 0);
+  const TYPE_HINT = "只支持 PDF、Word、Excel、PPT、文本和 PostScript 文件";
   // IPP 的 job-state：3 排队、4 暂停、5 打印中、6 停止，这几种状态下任务还可以取消
   const ACTIVE_STATES = new Set([3, 4, 5, 6]);
   const PRINTER_REASON_HINTS = {
@@ -121,6 +128,7 @@
   let touchX = 0;
   let touchY = 0;
   let swiped = false;
+  let rejectedNotice = ""; // 选了不支持的文件时，预览上方要显示的提示
   const myJobs = new Set(); // 这次在页面上提交的任务号，任务表里高亮
 
   // ------------------------------------------------------------------ 访问密码
@@ -290,13 +298,35 @@
     return `<span class="ftype${large ? " lg" : ""}${kind ? ` ${kind}` : ""}" aria-hidden="true">${text || DOC_GLYPH}</span>`;
   }
 
+  // 文件类型和大小在本地先检查，不合格的直接说，不传给服务器
+  function fileProblem(file) {
+    const dot = file.name.lastIndexOf(".");
+    const ext = dot >= 0 ? file.name.slice(dot + 1).toLowerCase() : "";
+    if (!ACCEPTED.has(ext)) return `${file.name}：不支持这种文件`;
+    if (MAX_FILE_MB && file.size > MAX_FILE_MB * 1024 * 1024) return `${file.name}：超过 ${MAX_FILE_MB} MB`;
+    return "";
+  }
+
+  function noticeRejected(problems) {
+    rejectedNotice = problems.length ? `${problems.join("；")}。${TYPE_HINT}` : "";
+    renderBanners(activeItem());
+  }
+
   // 选好文件就先上传并转换。预览和打印用的是服务器上同一份结果：点打印时只是把它交给打印机，
   // 不用再上传、再转换一遍，所以预览里看到的就是打出来的样子
   function addFiles(fileList) {
     const chosen = Array.from(fileList);
     if (!chosen.length || busy) return;
+    const problems = [];
+    const accepted = chosen.filter((file) => {
+      const problem = fileProblem(file);
+      if (problem) problems.push(problem);
+      return !problem;
+    });
+    noticeRejected(problems);
+    if (!accepted.length) return; // 全都不合格：现在选中的文件保持不动
     files.forEach(discard);
-    files = chosen.map(makeItem);
+    files = accepted.map(makeItem);
     active = 0;
     renderTabs();
     draw();
@@ -489,6 +519,7 @@
     els.rangesError.hidden = !fieldError;
     els.rangesError.textContent = fieldError;
     const notes = [];
+    if (rejectedNotice) notes.push(["error", ICON.alert, rejectedNotice]);
     if (item) {
       if (item.layoutError && !custom) notes.push(["error", ICON.alert, item.layoutError.message]);
       if (item.view && item.view.notice) notes.push(["", ICON.info, item.view.notice]);

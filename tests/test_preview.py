@@ -258,6 +258,23 @@ def test_failed_upload_leaves_nothing_behind(tmp_path):
     assert list((tmp_path / "spool").iterdir()) == []
 
 
+@pytest.mark.parametrize(
+    "filename,data,message",
+    [
+        ("照片.jpg", bytes([0xFF, 0xD8, 0xFF, 0xE0]) + b"0" * 64, "不支持图片"),
+        ("setup.exe", b"MZ" + bytes([0x90, 0x00]), "不支持的文件类型"),
+    ],
+)
+def test_upload_rejects_files_that_cannot_be_printed(tmp_path, client, filename, data, message):
+    browser, headers, _, _ = client
+
+    res = browser.post("/api/previews", data={"file": (io.BytesIO(data), filename)}, headers=headers)
+
+    assert res.status_code == 400 and message in res.get_json()["error"]
+    # 被拒的文件不会留在服务器上
+    assert list((tmp_path / "spool").iterdir()) == []
+
+
 def test_page_images_are_rendered_once_and_cached(tmp_path, no_trimming, fake_render):
     cfg, preview = make_preview(tmp_path)
 

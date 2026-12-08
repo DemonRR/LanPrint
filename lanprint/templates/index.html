@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Crect width='24' height='24' rx='6' fill='%230071e3'/%3E%3Cpath d='M8 6V4h8v2M7 16H5a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2h-2' fill='none' stroke='%23fff' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'/%3E%3Crect x='8' y='13' width='8' height='7' rx='1' fill='%23fff'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="{{ url_for('static', filename='app.css') }}">
 </head>
-<body data-auth-required="{{ '1' if access_required else '0' }}">
+<body data-auth-required="{{ '1' if access_required else '0' }}" data-accept="{{ accept }}" data-max-file-mb="{{ max_file_mb }}">
   <header class="topbar">
     <div class="topbar-inner">
       <div class="brand">
