@@ -27,6 +27,7 @@
     "connecting-to-device": "正在连接打印机",
     "input-tray-missing": "纸盒没装好",
     "jammed": "打印机卡纸",
+    "usb-absent": "打印机未连接（USB 线被拔掉或没插好）",
   };
   const JOB_REASON_HINTS = {
     "job-hold-until-specified": "已暂停，等待放行",
@@ -1080,9 +1081,11 @@
 
   function renderPrinter(printer) {
     els.printerName.textContent = printer.label;
-    els.printerState.textContent = printer.state_label;
-    els.printerState.className = `pill ${printer.badge}`;
-    printerReady = printer.accepting && printer.state !== 5;
+    // 队列是配置，拔了 USB 线 CUPS 照样显示“空闲”；以 USB 总线的实情为准
+    const usbOk = printer.usb_present !== false;
+    els.printerState.textContent = usbOk ? printer.state_label : "未连接";
+    els.printerState.className = `pill ${usbOk ? printer.badge : "bad"}`;
+    printerReady = printer.accepting && printer.state !== 5 && usbOk;
 
     const hints = printer.reasons.map((reason) => PRINTER_REASON_HINTS[reason] || reason);
     if (!printer.accepting) hints.unshift("打印队列暂不接受新任务");

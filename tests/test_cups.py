@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import pytest
 from conftest import make_config
 
@@ -33,15 +35,16 @@ def test_recent_jobs_requests_job_id_and_normalizes_reasons(fake_cups):
     assert printing.lookup(2) == {"client": "192.168.110.23"}
 
 
-def test_printer_status_handles_list_valued_reasons(fake_cups):
+def test_printer_status_handles_list_valued_reasons(fake_cups, monkeypatch):
     fake_cups["printer"] = {
         "printer-state": 5, "printer-state-reasons": ["media-empty", "offline"],
         "printer-state-message": "", "printer-info": "HP Laser 105a (USB)", "printer-is-accepting-jobs": True,
     }
+    monkeypatch.setattr(printing, "usb_printer_present", lambda: True)
 
     assert printer_status("queue") == {
         "name": "queue", "label": "HP Laser 105a (USB)", "state": 5, "state_label": "已停止", "badge": "bad",
-        "reasons": ["media-empty", "offline"], "message": "", "accepting": True,
+        "reasons": ["media-empty", "offline"], "message": "", "accepting": True, "usb_present": True,
     }
 
 
@@ -50,6 +53,41 @@ def test_printer_status_drops_the_none_reason(fake_cups):
 
     assert printer_status(None)["reasons"] == []
     assert printer_status(None)["badge"] == "ok"
+
+
+def fake_usb_tree(root, device_class="07"):
+    """装一个最小的 USB 设备树：一台指定类别的设备。"""
+    interface = root / "1-1.0"
+    interface.mkdir(parents=True)
+    (interface / "bInterfaceClass").write_text(device_class)
+
+
+def test_usb_presence_is_reported_when_the_cable_is_pulled(fake_cups, monkeypatch, tmp_path):
+    # 队列是配置，拔了线 CUPS 照样显示“空闲”；网页要按 USB 总线的实情提示
+    fake_cups["printer"] = {"printer-state": 3, "printer-state-reasons": ["none"], "printer-info": "HP Laser 105a (USB)"}
+    monkeypatch.setattr(printing, "usb_printer_present", lambda: False)
+
+    status = printer_status("queue")
+
+    assert status["reasons"] == ["usb-absent"] and status["usb_present"] is False
+
+
+def test_usb_presence_detected_on_the_bus(tmp_path):
+    fake_usb_tree(tmp_path)
+    assert printing.usb_printer_present(root=tmp_path) is True
+
+    # USB 树上没有打印机类（07）设备时不算
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert printing.usb_printer_present(root=empty) is False
+
+    fake_usb_tree(tmp_path / "storage", device_class="08")
+    assert printing.usb_printer_present(root=tmp_path / "storage") is False
+
+
+def test_usb_presence_unknown_without_the_usb_tree(tmp_path):
+    # 读不到 USB 设备树的环境（非 Linux）不做判断
+    assert printing.usb_printer_present(root=tmp_path / "nonexistent") is None
 
 
 @pytest.mark.parametrize(

@@ -469,6 +469,23 @@ def _printer_message(value) -> str:
     return text
 
 
+def usb_printer_present(root: Path = Path("/sys/bus/usb/devices")) -> bool | None:
+    """USB 总线上有没有打印机类的设备（USB 设备类 07）。HP Laser 105a 只走 USB，插着就在。
+
+    拔了线 CUPS 也不会改队列状态，网页得自己看实情。读不到 USB 设备树的环境（非 Linux）
+    返回 None，这时照旧只信 CUPS。
+    """
+    if not root.is_dir():
+        return None
+    for entry in root.iterdir():
+        try:
+            if (entry / "bInterfaceClass").read_text().strip() == "07":
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def printer_status(printer: str | None) -> dict:
     printers = _run(lambda conn: conn.getPrinters(), "读取打印机状态失败")
     name = printer or _run(lambda conn: conn.getDefault(), "读取打印机状态失败")
@@ -478,15 +495,20 @@ def printer_status(printer: str | None) -> dict:
     if attrs is None:
         raise PrintError(f"打印队列 {name} 不存在，请检查 LANPRINT_PRINTER 配置", 503)
     state = attrs.get("printer-state", 3)
+    reasons = [r for r in _keywords(attrs.get("printer-state-reasons")) if r != "none"]
+    usb = usb_printer_present()
+    if usb is False:
+        reasons.append("usb-absent")
     return {
         "name": name,
         "label": attrs.get("printer-info") or name,
         "state": state,
         "state_label": PRINTER_STATE_LABEL.get(state, "未知"),
         "badge": PRINTER_BADGE.get(state, "bad"),
-        "reasons": [r for r in _keywords(attrs.get("printer-state-reasons")) if r != "none"],
+        "reasons": reasons,
         "message": _printer_message(attrs.get("printer-state-message")),
         "accepting": bool(attrs.get("printer-is-accepting-jobs", True)),
+        "usb_present": usb,
     }
 
 
