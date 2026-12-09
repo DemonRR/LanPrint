@@ -133,27 +133,44 @@ def clean_title(filename: str) -> str:
 
 _soffice_lock = threading.Lock()
 
+# LibreOffice 导出 PDF 时默认会把超过 300 dpi 的位图缩小。带阴影的形状、带透明通道的图片都是先栅格化成
+# 高分辨率位图再逐张缩小，几十页的 PPT 光这一步就要十来秒。打印机是 600 dpi 的黑白机，图片保持原来的
+# 像素已经足够清楚，所以关掉它。参数要跟在过滤器名后面，三类文档的过滤器名各不相同
+_PDF_EXPORT_FILTER = {
+    **dict.fromkeys(("doc", "docx", "dot", "dotx", "odt", "rtf"), "writer_pdf_Export"),
+    **dict.fromkeys(("xls", "xlsx", "xltx", "ods", "csv"), "calc_pdf_Export"),
+    **dict.fromkeys(("ppt", "pptx", "potx", "odp"), "impress_pdf_Export"),
+}
+_PDF_EXPORT_OPTIONS = (
+    '{"ReduceImageResolution":{"type":"boolean","value":"false"},"Quality":{"type":"long","value":"90"}}'
+)
+
 
 def office_to_pdf(src: Path, profile_dir: Path, outdir: Path, timeout: int) -> Path:
     exe = shutil.which("soffice") or shutil.which("libreoffice")
     if not exe:
         raise PrintError("服务器没有安装 LibreOffice，无法直接打印 Office 文档，请先转成 PDF 再上传", 422)
     profile_dir.mkdir(parents=True, exist_ok=True)
-    cmd = [
+    command = [
         exe, f"-env:UserInstallation={profile_dir.resolve().as_uri()}",
         "--headless", "--norestore", "--nolockcheck", "--nodefault",
-        "--convert-to", "pdf", "--outdir", str(outdir), str(src),
     ]
+    pdf = outdir / f"{src.stem}.pdf"
+    export_filter = _PDF_EXPORT_FILTER.get(src.suffix[1:].lower(), "")
     try:
         # 同一个配置目录只能跑一个 soffice 实例，转换只能串行
         with _soffice_lock:
-            proc = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+            # 带参数的写法 LibreOffice 7.4 起才认；不认时不出文件也不报错，所以再按默认方式转一遍
+            for target in (f"pdf:{export_filter}:{_PDF_EXPORT_OPTIONS}", "pdf"):
+                proc = subprocess.run(
+                    command + ["--convert-to", target, "--outdir", str(outdir), str(src)],
+                    stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
+                )
+                if proc.returncode == 0 and pdf.is_file():
+                    return pdf
     except subprocess.TimeoutExpired:
         raise PrintError(f"文档转换超过 {timeout} 秒仍未完成，请先转成 PDF 再上传", 422)
-    pdf = outdir / f"{src.stem}.pdf"
-    if proc.returncode != 0 or not pdf.is_file():
-        raise PrintError("文档转换失败，文件可能已损坏或设有打开密码，请先转成 PDF 再上传", 422)
-    return pdf
+    raise PrintError("文档转换失败，文件可能已损坏或设有打开密码，请先转成 PDF 再上传", 422)
 
 
 def recorded_page_count(docx: Path) -> int | None:
@@ -565,8 +582,10 @@ def stage(stream, filename: str, cfg: Config) -> Staged:
         if kind == "office":
             office_src = workdir / f"document.{ext}"
             raw.rename(office_src)
+            started = time.monotonic()
             path = office_to_pdf(office_src, cfg.spool_dir / "lo-profile", workdir, cfg.office_timeout)
             path, blank_removed = trim_trailing_blank_pages(path, workdir)
+            LOG.info("“%s”转成 %d 页 PDF 用了 %.1f 秒", title, page_count(path) or 0, time.monotonic() - started)
             if ext in _WORD_EXTENSIONS:
                 warning = layout_warning(path, office_src, blank_removed)
         elif ext == "pdf":

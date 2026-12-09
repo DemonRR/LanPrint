@@ -1,5 +1,8 @@
 import io
+import logging
+import subprocess
 import zipfile
+from pathlib import Path
 
 import pytest
 from conftest import make_config
@@ -262,6 +265,79 @@ def test_trim_skips_broken_pdf(tmp_path, monkeypatch):
     broken.write_bytes(b"%PDF-1.7\nnot really a pdf")
 
     assert trim_trailing_blank_pages(broken, tmp_path) == (broken, 0)
+
+
+# ------------------------------------------------------------- LibreOffice 转换
+
+
+def fake_soffice(monkeypatch, produce):
+    """替身 soffice：记下每次的导出写法，produce 决定这一次转不转得出 PDF。"""
+    calls = []
+
+    def run(cmd, **options):
+        target = cmd[cmd.index("--convert-to") + 1]
+        calls.append(target)
+        if produce(target):
+            outdir = Path(cmd[cmd.index("--outdir") + 1])
+            (outdir / f"{Path(cmd[-1]).stem}.pdf").write_bytes(PDF_HEAD)
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(printing.shutil, "which", lambda name: "/usr/bin/soffice" if name == "soffice" else None)
+    monkeypatch.setattr(printing.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize(
+    "filename,filter_name",
+    [("方案.pptx", "impress_pdf_Export"), ("报告.docx", "writer_pdf_Export"), ("表格.xlsx", "calc_pdf_Export")],
+)
+def test_office_is_exported_without_downscaling_images(tmp_path, monkeypatch, filename, filter_name):
+    # 缩小位图是 LibreOffice 导出里最慢的一步，图片多的文档要多花十来秒；打印机只有 600 dpi，原样保留足够
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    calls = fake_soffice(monkeypatch, lambda target: True)
+
+    pdf = printing.office_to_pdf(tmp_path / filename, tmp_path / "profile", outdir, 60)
+
+    assert pdf == outdir / f"{Path(filename).stem}.pdf" and pdf.is_file()
+    target, = calls
+    assert target.startswith(f"pdf:{filter_name}:")
+    assert '"ReduceImageResolution":{"type":"boolean","value":"false"}' in target
+
+
+def test_conversion_falls_back_to_plain_pdf_when_export_options_are_not_understood(tmp_path, monkeypatch):
+    # 旧版本的 LibreOffice 不认参数：不出文件也不报错，要按默认方式再转一遍
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    calls = fake_soffice(monkeypatch, lambda target: target == "pdf")
+
+    pdf = printing.office_to_pdf(tmp_path / "方案.pptx", tmp_path / "profile", outdir, 60)
+
+    assert pdf.is_file()
+    assert len(calls) == 2 and calls[1] == "pdf"
+
+
+def test_conversion_fails_when_libreoffice_cannot_convert(tmp_path, monkeypatch):
+    outdir = tmp_path / "out"
+    outdir.mkdir()
+    fake_soffice(monkeypatch, lambda target: False)
+
+    with pytest.raises(PrintError) as exc:
+        printing.office_to_pdf(tmp_path / "方案.pptx", tmp_path / "profile", outdir, 60)
+
+    assert exc.value.status == 422 and "转换失败" in str(exc.value)
+
+
+def test_conversion_time_is_logged(tmp_path, monkeypatch, caplog):
+    # 大文档转换要几十秒，用时记进日志，嫌慢的时候有数可查
+    outdir = tmp_path / "spool"
+    outdir.mkdir(exist_ok=True)
+    fake_soffice(monkeypatch, lambda target: True)
+
+    with caplog.at_level(logging.INFO, logger="lanprint"):
+        printing.stage(io.BytesIO(ZIP_HEAD), "方案.pptx", make_config(tmp_path))
+
+    assert "方案.pptx" in caplog.text and "秒" in caplog.text
 
 
 # ------------------------------------------------------------------ 完整提交流程

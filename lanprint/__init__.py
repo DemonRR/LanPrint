@@ -1,4 +1,6 @@
 """LanPrint：让局域网内的设备通过网页调用本机的 CUPS 打印机。"""
+import logging
+
 from flask import Flask
 
 from .admin import bp as admin_bp
@@ -11,6 +13,14 @@ def create_app(config: Config | None = None) -> Flask:
     config = config or Config.from_env()
     config.state_dir.mkdir(parents=True, exist_ok=True)
     config.spool_dir.mkdir(parents=True, exist_ok=True)
+
+    # 把文档转成 PDF 可能要几十秒，用时记进 journal（服务由 systemd 启动，标准错误就是日志），
+    # 嫌慢的时候有数可查
+    logger = logging.getLogger("lanprint")
+    logger.setLevel(logging.INFO)
+    logger.propagate = False  # 不然警告及以上会再由 logging 的兜底处理器输出一遍
+    if not logger.handlers:
+        logger.addHandler(logging.StreamHandler())
 
     app = Flask(__name__)
     app.config["LANPRINT"] = config
