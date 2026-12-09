@@ -142,6 +142,7 @@
               <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 11v5M12 8h.01"/></svg>
               纸张 A4 · 黑白打印 · 不支持自动双面
             </summary>
+            <p>选好文件后随时可以点“打印”，不用等预览出来；预览只是让你先看一眼排版。</p>
             <p>这台打印机只有 A4 纸、只能黑白打印。需要双面时：先选“仅奇数页”打印，把纸翻面放回，再选“仅偶数页”。</p>
             <p>每张多页按行列排：2 页上下、4 页 2×2、6 页 3 行 2 列、9 页 3×3；“页面顺序”决定从哪一格开始填。页面比例和格子差得多时内容会转 90°，出纸后转纸阅读，预览里会提示。</p>
             <p>“横向”按 A4 横纸排版。打印机只能竖着进纸，出纸后把纸转 90° 看就是预览里的样子。</p>
@@ -225,19 +226,23 @@
       </div>
     </main>
 
-    <section class="panel jobs-panel" aria-labelledby="jobs-title">
-      <header class="panel-head">
+    <details id="jobs-panel" class="panel jobs-panel">
+      <summary class="panel-head">
         <h2 id="jobs-title" class="panel-title">打印任务</h2>
-        <span class="hint">最近 {{ job_limit }} 条，自动刷新</span>
-      </header>
-      <table class="jobs">
-        <thead>
-          <tr><th>状态</th><th>文件</th><th>时间</th><th>来源</th><th><span class="visually-hidden">操作</span></th></tr>
-        </thead>
-        <tbody id="jobs"></tbody>
-      </table>
-      <p id="jobs-empty" class="empty">还没有打印任务</p>
-    </section>
+        <span id="jobs-hint" class="hint"></span>
+        <svg class="chevron" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg>
+      </summary>
+      <div class="jobs-body">
+        <p class="jobs-note">最近 {{ job_limit }} 条，自动刷新；进行中的任务可以取消</p>
+        <table class="jobs">
+          <thead>
+            <tr><th>状态</th><th>文件</th><th>时间</th><th>来源</th><th><span class="visually-hidden">操作</span></th></tr>
+          </thead>
+          <tbody id="jobs"></tbody>
+        </table>
+        <p id="jobs-empty" class="empty">还没有打印任务</p>
+      </div>
+    </details>
 
     <footer class="footer">LanPrint · 仅对本局域网提供打印服务</footer>
   </div>

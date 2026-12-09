@@ -709,6 +709,10 @@ a.btn:hover { text-decoration: none; }
 .status-title { margin: 0; font-size: 16px; font-weight: 600; }
 .status-text { margin: 0; max-width: 380px; color: var(--muted); font-size: 13px; line-height: 1.55; word-break: break-word; }
 .stage-status .btn { margin-top: 12px; }
+.stage-status .btn-primary { height: 40px; padding: 0 22px; border-radius: 12px; font-size: 15px; }
+/* 转换期间可以直接打印：这句话要让人看得见 */
+.stage-status.can-print .status-text { color: var(--text-2); }
+.status-note { margin: 0; max-width: 380px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 
 /* 设置改了、新的预览还在服务器上生成时，画布顶上走一条细线 */
 .stage-progress { position: absolute; top: 0; left: 0; right: 0; height: 2px; overflow: hidden; background: var(--blue-soft); }
@@ -842,14 +846,22 @@ a.btn:hover { text-decoration: none; }
 
 /* ------------------------------------------------------------------ 打印任务 */
 
-.jobs-panel { margin-top: 20px; padding: 16px 20px 10px; }
+/* 平时收着，只留一行；进行中的任务数写在右边，想看记录的人自己点开 */
+.jobs-panel { margin-top: 20px; padding: 0 20px; }
+.jobs-body { padding-bottom: 10px; }
 .panel-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
-  margin-bottom: 6px;
+  min-height: 50px;
+  cursor: pointer;
+  list-style: none;
 }
+.panel-head::-webkit-details-marker { display: none; }
+.panel-head .panel-title { flex: 1; }
+.jobs-panel .chevron { flex: none; color: var(--faint); transition: transform 0.18s ease; }
+.jobs-panel[open] .chevron { transform: rotate(90deg); }
+.jobs-note { margin: 0 0 2px; color: var(--muted); font-size: 12px; }
 
 .jobs { width: 100%; border-collapse: collapse; font-size: 13px; }
 .jobs th, .jobs td { padding: 10px 8px; border-top: 1px solid var(--line); text-align: left; vertical-align: middle; }
@@ -1091,7 +1103,7 @@ a.btn:hover { text-decoration: none; }
   .action-right { gap: 10px; }
   .btn-print { min-width: 96px; height: 42px; padding: 0 20px; font-size: 15px; }
   .btn-cancel { height: 42px; padding: 0 14px; }
-  .jobs-panel { padding: 14px 14px 8px; }
+  .jobs-panel { padding: 0 14px; }
   .jobs th:nth-child(3), .jobs td:nth-child(3) { display: none; }
   .viewer img { max-width: calc(100vw - 20px); max-height: calc(100vh - 140px); }
   .vbtn { width: 40px; height: 40px; }

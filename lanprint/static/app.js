@@ -43,6 +43,8 @@
   // 服务器上普通预览图的宽度（像素），和 printing.PREVIEW_WIDTH 一致；屏幕上要显示得更宽时改取大图
   const THUMB_WIDTH = 1000;
   const SHEET_GAP = 28; // 纸和画布边缘至少留出的空白
+  const JOBS_KEY = "lanprint.jobsOpen"; // 打印任务列表上次是点开的还是收着的
+  const SLOW_AFTER = 8; // 转换超过这么多秒时，提示可以先在电脑上转成 PDF
   const ICON = {
     file: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>',
     files: '<svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M8 7V5a2 2 0 0 1 2-2h4l5 5v9a2 2 0 0 1-2 2h-1"/><path d="M13 3v4h5"/><path d="M5 9h4l5 5v7a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V10a1 1 0 0 1 1-1z"/></svg>',
@@ -106,6 +108,8 @@
     noteText: $("printer-note-text"),
     jobs: $("jobs"),
     jobsEmpty: $("jobs-empty"),
+    jobsPanel: $("jobs-panel"),
+    jobsHint: $("jobs-hint"),
     overlay: $("auth-overlay"),
     authForm: $("auth-form"),
     authCode: $("auth-code"),
@@ -133,6 +137,7 @@
   let touchY = 0;
   let swiped = false;
   let rejectedNotice = ""; // 选了不支持的文件时，预览上方要显示的提示
+  let lastJobs = []; // 最近一次拿到的打印任务；任务列表平时收着，点开时直接用
   const myJobs = new Set(); // 这次在页面上提交的任务号，任务表里高亮
 
   // ------------------------------------------------------------------ 访问密码
@@ -288,10 +293,10 @@
 
   function makeItem(file) {
     return {
-      file, preview: null, pending: null, progress: "", error: null,
+      file, preview: null, pending: null, progress: "", elapsed: 0, error: null,
       view: null, layoutError: null, layoutSeq: 0, layoutRequest: null, layoutPending: false,
       index: 0, imgSeq: 0, cache: new Map(), urls: new Set(),
-      jobId: 0, job: null, printError: null, tab: null,
+      jobId: 0, job: null, jobSeen: false, cancelError: null, printError: null, tab: null,
     };
   }
 
@@ -341,17 +346,18 @@
   function startPreview(item) {
     const form = new FormData();
     form.append("file", item.file, item.file.name);
-    const waiting = "正在转换，页数多的文档可能要十几秒…";
+    const converting = "预览生成中…";
     let startedAt = 0;
     let ticker = null;
     const report = (text) => {
       clearInterval(ticker);
-      if (text === waiting) {
+      if (text === converting) {
         // 转换期间每秒更新一次，几十页的文档不会看起来像卡住了
         startedAt = Date.now();
         ticker = setInterval(() => {
           if (!item.pending) return clearInterval(ticker);
-          item.progress = `正在转换，已用 ${Math.round((Date.now() - startedAt) / 1000)} 秒…`;
+          item.elapsed = Math.round((Date.now() - startedAt) / 1000);
+          item.progress = `预览生成中，已用 ${item.elapsed} 秒…`;
           refreshItem(item);
         }, 1000);
       }
@@ -361,8 +367,9 @@
     item.error = null;
     item.printError = null;
     item.preview = null;
+    item.elapsed = 0;
     report("正在上传…");
-    item.pending = postForm("/api/previews", form, report, waiting)
+    item.pending = postForm("/api/previews", form, report, converting)
       .then((preview) => {
         item.preview = preview;
         if (preview.pages) requestLayout(item);
@@ -374,6 +381,7 @@
         clearInterval(ticker);
         item.pending = null;
         item.progress = "";
+        item.elapsed = 0;
         refreshItem(item);
       });
   }
@@ -497,12 +505,13 @@
     els.pager.hidden = mode !== "sheet";
   }
 
-  function showStatus(kind, title, text, actionLabel, action) {
+  // 画布中间的说明：图标、标题、一行说明，可以再带一行小字和一个按钮
+  function showStatus(kind, { title, text = "", note = "", action = null }) {
     stageMode("status");
-    // 说明文字单独更新（上传进度一直在变），其余部分没变就不重画，免得转圈的一直重新开始
-    const signature = `${kind}|${title}|${actionLabel}`;
+    // 说明文字单独更新（进度一直在变），其余部分没变就不重画，免得转圈的一直重新开始
+    const signature = `${kind}|${title}|${note}|${action ? action.label : ""}`;
     if (els.stageStatus.dataset.signature === signature) {
-      els.stageStatus.querySelector(".status-text").textContent = text || "";
+      els.stageStatus.querySelector(".status-text").textContent = text;
       return;
     }
     els.stageStatus.dataset.signature = signature;
@@ -515,16 +524,25 @@
     heading.textContent = title;
     const detail = document.createElement("p");
     detail.className = "status-text";
-    detail.textContent = text || "";
-    els.stageStatus.replaceChildren(icon, heading, detail);
-    if (actionLabel) {
+    detail.textContent = text;
+    const parts = [icon, heading, detail];
+    if (note) {
+      const tip = document.createElement("p");
+      tip.className = "status-note";
+      tip.textContent = note;
+      parts.push(tip);
+    }
+    // 画布里有打印按钮时（转换期间），说明文字不再是灰色小字，要让人看见“不用等预览”
+    els.stageStatus.classList.toggle("can-print", Boolean(action && action.primary));
+    if (action) {
       const button = document.createElement("button");
       button.type = "button";
-      button.className = "btn btn-secondary";
-      button.textContent = actionLabel;
-      button.addEventListener("click", action);
-      els.stageStatus.append(button);
+      button.className = `btn ${action.primary ? "btn-primary" : "btn-secondary"}`;
+      button.textContent = action.label;
+      button.addEventListener("click", action.run);
+      parts.push(button);
     }
+    els.stageStatus.replaceChildren(...parts);
   }
 
   function renderBanners(item) {
@@ -565,22 +583,33 @@
     els.replaceBtn.hidden = !item;
     els.stageProgress.hidden = !(item && item.layoutPending && item.view);
     if (!item) return stageMode("empty");
-    if (item.jobId) return showStatus("ok", "已提交打印", jobLine(item));
-    if (item.printError) return showStatus("bad", "没有提交成功", item.printError.message, "重试", () => retryPrint(item));
+    if (item.jobId) return drawSubmitted(item);
+    if (item.printError) {
+      return showStatus("bad", { title: "没有提交成功", text: item.printError.message, action: { label: "重试", run: () => retryPrint(item) } });
+    }
     if (!item.preview) {
       if (item.error) {
-        return showStatus("bad", item.error.auth ? "需要访问密码" : "这个文件没法打印", item.error.message);
+        return showStatus("bad", { title: item.error.auth ? "需要访问密码" : "这个文件没法打印", text: item.error.message });
       }
       // 标题固定，进度写在下面一行：转圈不会被每秒重建，看起来不抖。
-      // 打印只用转换好的文件，不等预览图，所以转换期间就能点打印
-      const hint = waiting || busy || !printerReady ? "" : "（不用等预览，可以直接点“打印”）";
-      return showStatus("loading", waiting ? "转换完就自动打印" : "正在准备文件…", (item.progress || "正在上传…") + hint);
+      // 打印只用转换好的文件，不等预览图，所以转换期间就能点打印。有人会以为要等预览出来，
+      // 所以这里写明“不用等预览”，画布里直接放一个打印按钮
+      const progress = item.elapsed ? `已用 ${item.elapsed} 秒…` : item.progress;
+      if (waiting) return showStatus("loading", { title: "转换完就自动打印", text: progress });
+      const printable = !busy && printerReady;
+      const count = files.filter(canPrint).length;
+      return showStatus("loading", {
+        title: "正在生成预览…",
+        text: printable ? `${progress}，不用等预览出来就能打印` : progress,
+        note: item.elapsed >= SLOW_AFTER ? "页数多、图片多的文档转得慢。在电脑上另存为 PDF 再上传，就没有这一步的等待" : "",
+        action: printable ? { label: count > 1 ? `打印 ${count} 个文件` : "直接打印", primary: true, run: printAll } : null,
+      });
     }
     if (!item.preview.pages) {
-      return showStatus("info", "这个文件没有预览", "这个 PDF 的页数读不出来，确认无误后可以直接打印");
+      return showStatus("info", { title: "这个文件没有预览", text: "这个 PDF 的页数读不出来，确认无误后可以直接打印" });
     }
     if (!item.view) {
-      if (item.layoutError) return showStatus("bad", item.layoutError.message, "请检查页码范围和奇偶页面的设置");
+      if (item.layoutError) return showStatus("bad", { title: item.layoutError.message, text: "请检查页码范围和奇偶页面的设置" });
       return drawPlaceholder();
     }
     drawSheet(item, 0);
@@ -628,7 +657,7 @@
       })
       .catch((err) => {
         if (seq !== item.imgSeq || err.auth) return;
-        showStatus("bad", "这一张显示不出来", err.message, "重试", () => draw());
+        showStatus("bad", { title: "这一张显示不出来", text: err.message, action: { label: "重试", run: draw } });
       });
     // 旁边的一张先取回来，翻页时就不用等
     for (const number of [item.index, item.index + 2]) {
@@ -896,6 +925,36 @@
     printAll();
   }
 
+  // 提交之后画布上显示任务的进度。任务列表平时收着，所以还没打完的任务在这里就能取消
+  function drawSubmitted(item) {
+    const job = item.job;
+    const ended = { 6: "任务已停止", 7: "任务已取消", 8: "打印出错" };
+    return showStatus(job && job.badge === "bad" ? "bad" : "ok", {
+      title: (job && ended[job.state]) || "已提交打印",
+      text: jobLine(item),
+      note: item.cancelError || (job && [4, 6, 8].includes(job.state) ? jobDetail(job) : ""),
+      action: job && ACTIVE_STATES.has(job.state) ? { label: "取消打印", run: () => cancelSubmitted(item) } : null,
+    });
+  }
+
+  // 取消还没打完的任务；没取消成功时把原因写在画布上
+  async function cancelSubmitted(item) {
+    try {
+      await api(`/api/jobs/${item.jobId}/cancel`, { method: "POST" });
+      // 有的队列不保留被取消的任务，刷新时它可能已经不在列表里，所以先记下结果
+      item.job = { ...(item.job || {}), state: 7, badge: "bad", state_label: "已取消" };
+    } catch (err) {
+      if (!err.auth) item.cancelError = `没有取消成功：${err.message}`;
+    }
+    files.forEach(refreshItem);
+    refresh();
+  }
+
+  // 任务被暂停、停止或出错的原因：打印机给的提示，或者状态原因翻成中文
+  function jobDetail(job) {
+    return job.message || job.reasons.map((reason) => JOB_REASON_HINTS[reason] || "").filter(Boolean).join("；");
+  }
+
   // ------------------------------------------------------------------ 操作栏
 
   function jobLine(item) {
@@ -910,7 +969,10 @@
     }
     if (item.printError) return { status: item.printError.message, kind: "bad" };
     if (item.error) return { status: item.error.auth ? "等输入密码后继续" : item.error.message, kind: item.error.auth ? "" : "bad" };
-    if (item.pending) return { status: waiting ? `转换完就自动打印 · ${item.progress}` : item.progress, kind: "" };
+    if (item.pending) {
+      const hint = !waiting && !busy && printerReady ? "，可以直接打印" : "";
+      return { status: waiting ? `转换完就自动打印 · ${item.progress}` : `${item.progress}${hint}`, kind: "" };
+    }
     if (item.layoutError) return { status: item.layoutError.message, kind: "bad" };
     if (item.view && item.view.mode !== "none") {
       const view = item.view;
@@ -935,7 +997,7 @@
     const parts = [];
     if (waiting) parts.push("转换完就自动打印");
     if (ready) parts.push(`${ready} 个可以打印`);
-    if (working) parts.push(`${working} 个还在处理`);
+    if (working) parts.push(`${working} 个在生成预览${!busy && printerReady ? "，可以直接打印" : ""}`);
     if (problems) parts.push(`${problems} 个有问题，不会提交`);
     if (done) parts.push(`${done} 个已提交`);
     const kind = problems ? "bad" : done && done === files.length ? "ok" : "";
@@ -1031,6 +1093,35 @@
   }
 
   function renderJobs(jobs) {
+    lastJobs = jobs;
+    const active = jobs.filter((job) => ACTIVE_STATES.has(job.state)).length;
+    els.jobsHint.textContent = active ? `${active} 个进行中` : "";
+
+    // 这次提交的任务：文件标签和操作栏跟着显示它的进度
+    let followed = false;
+    for (const item of files) {
+      if (!item.jobId) continue;
+      const job = jobs.find((entry) => entry.id === item.jobId);
+      if (job) {
+        if (!item.job || job.state !== item.job.state) {
+          item.job = job;
+          item.cancelError = null;
+          followed = true;
+        }
+        item.jobSeen = true;
+      } else if (item.jobSeen && item.job && ACTIVE_STATES.has(item.job.state)) {
+        // 队列不保留打完的任务时，它会从列表里消失：消失前还在打印的，按已完成算
+        item.job = { ...item.job, state: 9, badge: "ok", state_label: "已完成" };
+        followed = true;
+      }
+    }
+    if (followed) files.forEach(refreshItem);
+
+    // 任务列表平时收着，收着的时候不用画表格
+    if (els.jobsPanel.open) renderJobRows(jobs);
+  }
+
+  function renderJobRows(jobs) {
     const rows = jobs.map((job) => {
       const tr = document.createElement("tr");
       tr.classList.toggle("mine", myJobs.has(job.id));
@@ -1045,7 +1136,7 @@
       title.className = "title";
       title.textContent = job.title;
       if ([4, 6, 8].includes(job.state)) {
-        const detail = job.message || job.reasons.map((reason) => JOB_REASON_HINTS[reason] || "").filter(Boolean).join("；");
+        const detail = jobDetail(job);
         if (detail) {
           const line = document.createElement("div");
           line.className = "detail";
@@ -1086,18 +1177,6 @@
     });
     els.jobs.replaceChildren(...rows);
     els.jobsEmpty.hidden = jobs.length > 0;
-
-    // 这次提交的任务：文件标签和操作栏跟着显示它的进度
-    let followed = false;
-    for (const item of files) {
-      if (!item.jobId) continue;
-      const job = jobs.find((entry) => entry.id === item.jobId);
-      if (job && (!item.job || job.state !== item.job.state)) {
-        item.job = job;
-        followed = true;
-      }
-    }
-    if (followed) files.forEach(refreshItem);
   }
 
   async function refresh() {
@@ -1154,6 +1233,13 @@
 
   els.printBtn.addEventListener("click", printAll);
   els.cancelBtn.addEventListener("click", cancelPrint);
+
+  // 任务列表平时收着；点开过的人下次进来还开着
+  els.jobsPanel.open = localStorage.getItem(JOBS_KEY) === "1";
+  els.jobsPanel.addEventListener("toggle", () => {
+    localStorage.setItem(JOBS_KEY, els.jobsPanel.open ? "1" : "0");
+    if (els.jobsPanel.open) renderJobRows(lastJobs);
+  });
   els.replaceBtn.addEventListener("click", () => els.fileInput.click());
   els.dropzone.addEventListener("click", () => els.fileInput.click());
   els.zoomBtn.addEventListener("click", openViewer);
