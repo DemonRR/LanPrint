@@ -71,6 +71,7 @@
     layout: $("layout"),
     layoutRow: $("layout-row"),
     printBtn: $("print-btn"),
+    cancelBtn: $("cancel-btn"),
     fileTabs: $("file-tabs"),
     zoomBtn: $("zoom-btn"),
     banners: $("banners"),
@@ -117,6 +118,9 @@
   let files = [];
   let active = 0; // 预览里正在显示第几个文件
   let busy = false;
+  let waiting = false; // 点了打印、还在等文件转换完：任务没提交，可以取消
+  let cancelWait = null;
+  let cancelled = false;
   let printerReady = false;
   let refreshing = false;
   let timer = null;
@@ -567,8 +571,10 @@
       if (item.error) {
         return showStatus("bad", item.error.auth ? "需要访问密码" : "这个文件没法打印", item.error.message);
       }
-      // 标题固定，进度写在下面一行：转圈不会被每秒重建，看起来不抖
-      return showStatus("loading", "正在准备文件…", item.progress || "正在上传…");
+      // 标题固定，进度写在下面一行：转圈不会被每秒重建，看起来不抖。
+      // 打印只用转换好的文件，不等预览图，所以转换期间就能点打印
+      const hint = waiting || busy || !printerReady ? "" : "（不用等预览，可以直接点“打印”）";
+      return showStatus("loading", waiting ? "转换完就自动打印" : "正在准备文件…", (item.progress || "正在上传…") + hint);
     }
     if (!item.preview.pages) {
       return showStatus("info", "这个文件没有预览", "这个 PDF 的页数读不出来，确认无误后可以直接打印");
@@ -816,16 +822,35 @@
     return postForm("/api/print", form, () => {}, "转换中…");
   }
 
+  // 点了打印之后等文件转换完。这期间任务还没提交，点了“取消打印”就不再提交，转换照常做完留给预览
+  function waitFor(item) {
+    waiting = true;
+    files.forEach(refreshItem);
+    const cancel = new Promise((resolve) => { cancelWait = resolve; });
+    return Promise.race([item.pending, cancel]).then(() => {
+      cancelWait = null;
+      waiting = false;
+    });
+  }
+
+  function cancelPrint() {
+    if (!waiting) return;
+    cancelled = true;
+    cancelWait();
+  }
+
   async function printAll() {
     if (busy) return;
     const targets = files.filter(canPrint);
     if (!targets.length) return;
     busy = true;
+    cancelled = false;
     files.forEach(refreshItem);
     let interrupted = false;
     for (const item of targets) {
       try {
-        if (item.pending) await item.pending; // 等文件传完、按现在的设置算完页，再提交
+        if (item.pending) await waitFor(item); // 等文件传完、按现在的设置算完页，再提交
+        if (cancelled) break;
         if (item.layoutRequest) await item.layoutRequest;
         if (item.error) throw item.error;
         if (item.layoutError) throw item.layoutError;
@@ -845,6 +870,7 @@
       }
     }
     busy = false;
+    cancelled = false;
     wantsPrint = interrupted;
     files.forEach(refreshItem);
     refresh();
@@ -884,7 +910,7 @@
     }
     if (item.printError) return { status: item.printError.message, kind: "bad" };
     if (item.error) return { status: item.error.auth ? "等输入密码后继续" : item.error.message, kind: item.error.auth ? "" : "bad" };
-    if (item.pending) return { status: item.progress, kind: "" };
+    if (item.pending) return { status: waiting ? `转换完就自动打印 · ${item.progress}` : item.progress, kind: "" };
     if (item.layoutError) return { status: item.layoutError.message, kind: "bad" };
     if (item.view && item.view.mode !== "none") {
       const view = item.view;
@@ -907,6 +933,7 @@
     const problems = count((item) => item.error || item.printError || item.layoutError);
     const done = count((item) => item.jobId);
     const parts = [];
+    if (waiting) parts.push("转换完就自动打印");
     if (ready) parts.push(`${ready} 个可以打印`);
     if (working) parts.push(`${working} 个还在处理`);
     if (problems) parts.push(`${problems} 个有问题，不会提交`);
@@ -952,7 +979,8 @@
     els.actionStatus.className = `action-status ${description.kind}`;
     els.actionSummary.textContent = sheetsSummary();
     els.printBtn.disabled = busy || !printable.length || !printerReady;
-    els.printBtn.textContent = busy ? "正在提交…" : printable.length > 1 ? `打印 ${printable.length} 个文件` : "打印";
+    els.printBtn.textContent = waiting ? "等待转换…" : busy ? "正在提交…" : printable.length > 1 ? `打印 ${printable.length} 个文件` : "打印";
+    els.cancelBtn.hidden = !waiting;
   }
 
   // -------------------------------------------------------------------- 放大看
@@ -1125,6 +1153,7 @@
   updateActionbar();
 
   els.printBtn.addEventListener("click", printAll);
+  els.cancelBtn.addEventListener("click", cancelPrint);
   els.replaceBtn.addEventListener("click", () => els.fileInput.click());
   els.dropzone.addEventListener("click", () => els.fileInput.click());
   els.zoomBtn.addEventListener("click", openViewer);
